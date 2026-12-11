@@ -349,6 +349,33 @@ final class FavoriteSyncCoordinator: ObservableObject {
             }
             return (nil, try? SidebarItemManager.shared.snapshot())
         }
+        applyMoveResult(result)
+    }
+
+    /// Move any Finder sidebar row directly after `anchorID` (or first when nil)
+    /// and immediately refresh the live snapshot and saved order.
+    func moveSidebarItem(itemID: UInt32, after anchorID: UInt32?) async {
+        let result: (failure: String?, liveRows: [SidebarItem]?) = await enqueue {
+            do {
+                let rows = try SidebarItemManager.shared.snapshot()
+                guard let row = rows.first(where: { $0.itemID == itemID }),
+                      let location = row.location else {
+                    return ("That row is no longer in Finder's sidebar.", nil)
+                }
+                try SidebarItemManager.shared.place(
+                    url: URL(fileURLWithPath: location),
+                    displayName: row.displayName,
+                    after: anchorID
+                )
+                return (nil, try? SidebarItemManager.shared.snapshot())
+            } catch {
+                return ("Couldn't move the row: \(error.localizedDescription)", nil)
+            }
+        }
+        applyMoveResult(result)
+    }
+
+    private func applyMoveResult(_ result: (failure: String?, liveRows: [SidebarItem]?)) {
         if let failure = result.failure {
             report(error: failure)
             return

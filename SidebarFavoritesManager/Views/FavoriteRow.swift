@@ -65,17 +65,11 @@ struct FavoriteRow: View {
 
             Spacer()
 
-            // Status and actions — every row shares the same three right-hand
-            // columns (move chevrons, status/hover actions, toggle) so chevrons
-            // align vertically across managed, spacer, and unmanaged rows.
-            if let onMove {
-                SidebarMoveButtons(enabled: inSidebar, onMove: onMove)
-            }
-
-            // The status and the hover actions share one slot, sized to a fixed
-            // minimum width and swapped by opacity, so nothing shifts on hover.
+            // The status and the hover actions share one fixed-width slot, with
+            // the status left-aligned so every row's dot lines up vertically.
             ZStack(alignment: .trailing) {
                 statusIndicator
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .opacity(isHovering ? 0 : 1)
 
                 HStack(spacing: 8) {
@@ -105,7 +99,7 @@ struct FavoriteRow: View {
                 .allowsHitTesting(isHovering)
                 .accessibilityHidden(!isHovering)
             }
-            .frame(minWidth: 74, alignment: .trailing)
+            .frame(width: 96, alignment: .trailing)
 
             // Enable/disable toggle
             Toggle("", isOn: Binding(
@@ -176,28 +170,6 @@ struct FavoriteRow: View {
     }
 }
 
-struct SidebarMoveButtons: View {
-    let enabled: Bool
-    let onMove: (Int) -> Void
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Button(action: { onMove(-1) }) {
-                Image(systemName: "chevron.up")
-            }
-            .help("Move up one place in Finder's sidebar")
-
-            Button(action: { onMove(1) }) {
-                Image(systemName: "chevron.down")
-            }
-            .help("Move down one place in Finder's sidebar")
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .disabled(!enabled)
-    }
-}
-
 /// A native or user-added Finder Favorites row that is not yet managed by
 /// SidebarFavorites Manager. Shown muted in the main list so users see the
 /// full Finder order and can adopt/manage any item with one click.
@@ -205,7 +177,6 @@ struct UnmanagedSidebarRow: View {
     let item: SidebarItem
     let onManage: () -> Void
     let onReveal: () -> Void
-    let onMove: (Int) -> Void
 
     @State private var isHovering = false
 
@@ -237,8 +208,6 @@ struct UnmanagedSidebarRow: View {
 
             Spacer()
 
-            SidebarMoveButtons(enabled: true, onMove: onMove)
-
             ZStack(alignment: .trailing) {
                 HStack(spacing: 4) {
                     Circle()
@@ -248,6 +217,7 @@ struct UnmanagedSidebarRow: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .opacity(isHovering ? 0 : 1)
 
                 HStack(spacing: 8) {
@@ -270,9 +240,9 @@ struct UnmanagedSidebarRow: View {
                 .allowsHitTesting(isHovering)
                 .accessibilityHidden(!isHovering)
             }
-            .frame(minWidth: 74, alignment: .trailing)
+            .frame(width: 96, alignment: .trailing)
 
-            // Reserve exact switch width so move chevrons align with managed rows.
+            // Reserve exact switch width so status columns align with managed rows.
             Toggle("", isOn: .constant(false))
                 .toggleStyle(.switch)
                 .labelsHidden()

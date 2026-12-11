@@ -341,9 +341,9 @@ struct ContentView: View {
     }
 
     private var favoritesList: some View {
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(displayRows) { entry in
+        List {
+            ForEach(displayRows) { entry in
+                Group {
                     switch entry {
                     case .managed(let favorite):
                         FavoriteRow(
@@ -353,8 +353,7 @@ struct ContentView: View {
                             onEdit: { openEditor(favorite.id.uuidString) },
                             onDelete: { favoritePendingDeletion = favorite },
                             onToggle: { toggleFavorite(favorite) },
-                            onReveal: { coordinator.revealInFinder(favorite.folderPath) },
-                            onMove: { offset in Task { await coordinator.moveInSidebar(favorite, by: offset) } }
+                            onReveal: { coordinator.revealInFinder(favorite.folderPath) }
                         )
                         // Reconciling a delete can take a moment (helper rebuild, sidebar
                         // patch, possible Finder restart); disable the row's controls while
@@ -372,15 +371,41 @@ struct ContentView: View {
                                 if let path = item.location {
                                     coordinator.revealInFinder(path)
                                 }
-                            },
-                            onMove: { offset in
-                                Task { await coordinator.moveSidebarItem(itemID: item.itemID, by: offset) }
                             }
                         )
                     }
-                    Divider()
                 }
+                .listRowInsets(EdgeInsets())
+                .listRowSeparator(.visible)
+                .moveDisabled(sidebarItemID(for: entry) == nil)
             }
+            .onMove(perform: handleMove)
+        }
+        .listStyle(.plain)
+    }
+
+    private func sidebarItemID(for entry: SidebarDisplayRow) -> UInt32? {
+        switch entry {
+        case .managed(let favorite):
+            return coordinator.boundItems[favorite.id]
+        case .unmanaged(let item):
+            return item.itemID
+        }
+    }
+
+    private func handleMove(from source: IndexSet, to destination: Int) {
+        guard let sourceIndex = source.first else { return }
+        var reordered = displayRows
+        let moved = reordered[sourceIndex]
+        guard let movedID = sidebarItemID(for: moved) else { return }
+
+        reordered.move(fromOffsets: source, toOffset: destination)
+        let newIndex = sourceIndex < destination ? destination - 1 : destination
+        guard reordered.indices.contains(newIndex) else { return }
+
+        let anchorID = reordered[..<newIndex].reversed().compactMap(sidebarItemID(for:)).first
+        Task {
+            await coordinator.moveSidebarItem(itemID: movedID, after: anchorID)
         }
     }
 
