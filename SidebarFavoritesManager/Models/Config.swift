@@ -65,18 +65,21 @@ struct Config: Codable {
     struct Settings: Codable {
         var launchAtLogin: Bool = false
         var showInMenuBar: Bool = true
+        var launchInBackground: Bool = false
         var signingIdentity: SigningIdentity = .automatic
 
         // Custom coding keys to handle older config files without signingIdentity
         enum CodingKeys: String, CodingKey {
             case launchAtLogin
             case showInMenuBar
+            case launchInBackground
             case signingIdentity
         }
 
-        init(launchAtLogin: Bool = false, showInMenuBar: Bool = true, signingIdentity: SigningIdentity = .automatic) {
+        init(launchAtLogin: Bool = false, showInMenuBar: Bool = true, launchInBackground: Bool = false, signingIdentity: SigningIdentity = .automatic) {
             self.launchAtLogin = launchAtLogin
             self.showInMenuBar = showInMenuBar
+            self.launchInBackground = launchInBackground
             self.signingIdentity = signingIdentity
         }
 
@@ -84,6 +87,7 @@ struct Config: Codable {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
             showInMenuBar = try container.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? true
+            launchInBackground = try container.decodeIfPresent(Bool.self, forKey: .launchInBackground) ?? false
             signingIdentity = try container.decodeIfPresent(SigningIdentity.self, forKey: .signingIdentity) ?? .automatic
         }
     }
