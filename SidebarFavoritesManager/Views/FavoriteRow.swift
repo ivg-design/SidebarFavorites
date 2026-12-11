@@ -203,6 +203,97 @@ struct FavoriteRow: View {
     }
 }
 
+/// A native or user-added Finder Favorites row that is not yet managed by
+/// SidebarFavorites Manager. Shown muted in the main list so users see the
+/// full Finder order and can adopt/manage any item with one click.
+struct UnmanagedSidebarRow: View {
+    let item: SidebarItem
+    let onManage: () -> Void
+    let onReveal: () -> Void
+    let onMove: (Int) -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.secondary.opacity(0.1))
+                    .frame(width: 40, height: 40)
+
+                Image(systemName: "folder")
+                    .font(.system(size: 18))
+                    .foregroundColor(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.displayName)
+                    .font(.headline)
+                    .foregroundColor(.secondary)
+
+                if let location = item.location {
+                    Text(location)
+                        .font(.caption)
+                        .foregroundColor(.secondary.opacity(0.8))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Spacer()
+
+            ZStack(alignment: .trailing) {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(Color.secondary.opacity(0.5))
+                        .frame(width: 6, height: 6)
+                    Text("Finder")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .opacity(isHovering ? 0 : 1)
+
+                HStack(spacing: 8) {
+                    Button(action: { onMove(-1) }) {
+                        Image(systemName: "chevron.up")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Move up one place in Finder's sidebar")
+
+                    Button(action: { onMove(1) }) {
+                        Image(systemName: "chevron.down")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Move down one place in Finder's sidebar")
+
+                    if item.location != nil {
+                        Button(action: onReveal) {
+                            Image(systemName: "folder")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Reveal in Finder")
+
+                        Button(action: onManage) {
+                            Image(systemName: "plus.circle")
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundColor(.accentColor)
+                        .help("Assign a custom icon in SidebarFavorites")
+                    }
+                }
+                .opacity(isHovering ? 1 : 0)
+                .allowsHitTesting(isHovering)
+                .accessibilityHidden(!isHovering)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(isHovering ? Color.primary.opacity(0.03) : Color.clear)
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
+    }
+}
+
 #Preview {
     VStack(spacing: 0) {
         FavoriteRow(

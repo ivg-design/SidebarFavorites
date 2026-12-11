@@ -68,7 +68,7 @@ struct ContentView: View {
             }
 
             // Favorites list
-            if configManager.config.favorites.isEmpty {
+            if configManager.config.favorites.isEmpty && coordinator.sidebarRows.isEmpty {
                 emptyState
             } else {
                 favoritesList
@@ -292,24 +292,92 @@ struct ContentView: View {
         return result
     }
 
+    private enum SidebarDisplayRow: Identifiable {
+        case managed(Favorite)
+        case unmanaged(SidebarItem)
+
+        var id: String {
+            switch self {
+            case .managed(let favorite):
+                return favorite.id.uuidString
+            case .unmanaged(let item):
+                return "unmanaged-\(item.itemID)"
+            }
+        }
+    }
+
+    private var displayRows: [SidebarDisplayRow] {
+        guard !coordinator.sidebarRows.isEmpty else {
+            return orderedFavorites.map { .managed($0) }
+        }
+
+        let favoritesByID = Dictionary(
+            configManager.config.favorites.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var favoriteByItemID: [UInt32: Favorite] = [:]
+        for (favID, itemID) in coordinator.boundItems {
+            if let fav = favoritesByID[favID] {
+                favoriteByItemID[itemID] = fav
+            }
+        }
+
+        var result: [SidebarDisplayRow] = []
+        var seen: Set<UUID> = []
+
+        for row in coordinator.sidebarRows {
+            if let favorite = favoriteByItemID[row.itemID] {
+                result.append(.managed(favorite))
+                seen.insert(favorite.id)
+            } else {
+                result.append(.unmanaged(row))
+            }
+        }
+
+        for favorite in orderedFavorites where !seen.contains(favorite.id) {
+            result.append(.managed(favorite))
+        }
+        return result
+    }
+
     private var favoritesList: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                ForEach(orderedFavorites) { favorite in
-                    FavoriteRow(
-                        favorite: favorite,
-                        inSidebar: coordinator.boundItems[favorite.id] != nil,
-                        isAdopted: favorite.sidebarProvenance == .adopted,
-                        onEdit: { openEditor(favorite.id.uuidString) },
-                        onDelete: { favoritePendingDeletion = favorite },
-                        onToggle: { toggleFavorite(favorite) },
-                        onReveal: { coordinator.revealInFinder(favorite.folderPath) },
-                        onMove: { offset in Task { await coordinator.moveInSidebar(favorite, by: offset) } }
-                    )
-                    // Reconciling a delete can take a moment (helper rebuild, sidebar
-                    // patch, possible Finder restart); disable the row's controls while
-                    // it's in flight so a double-delete or an edit mid-removal can't race.
-                    .disabled(deletingFavoriteIDs.contains(favorite.id))
+                ForEach(displayRows) { entry in
+                    switch entry {
+                    case .managed(let favorite):
+                        FavoriteRow(
+                            favorite: favorite,
+                            inSidebar: coordinator.boundItems[favorite.id] != nil,
+                            isAdopted: favorite.sidebarProvenance == .adopted,
+                            onEdit: { openEditor(favorite.id.uuidString) },
+                            onDelete: { favoritePendingDeletion = favorite },
+                            onToggle: { toggleFavorite(favorite) },
+                            onReveal: { coordinator.revealInFinder(favorite.folderPath) },
+                            onMove: { offset in Task { await coordinator.moveInSidebar(favorite, by: offset) } }
+                        )
+                        // Reconciling a delete can take a moment (helper rebuild, sidebar
+                        // patch, possible Finder restart); disable the row's controls while
+                        // it's in flight so a double-delete or an edit mid-removal can't race.
+                        .disabled(deletingFavoriteIDs.contains(favorite.id))
+                    case .unmanaged(let item):
+                        UnmanagedSidebarRow(
+                            item: item,
+                            onManage: {
+                                if let path = item.location {
+                                    openEditor(FavoriteEditorWindow.newPathPrefix + path)
+                                }
+                            },
+                            onReveal: {
+                                if let path = item.location {
+                                    coordinator.revealInFinder(path)
+                                }
+                            },
+                            onMove: { offset in
+                                Task { await coordinator.moveSidebarItem(itemID: item.itemID, by: offset) }
+                            }
+                        )
+                    }
                     Divider()
                 }
             }

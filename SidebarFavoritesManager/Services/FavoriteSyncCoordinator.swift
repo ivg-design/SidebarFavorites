@@ -337,6 +337,12 @@ final class FavoriteSyncCoordinator: ObservableObject {
     /// with reconcile passes, which snapshot and then write.
     func moveInSidebar(_ favorite: Favorite, by offset: Int) async {
         guard let itemID = boundItems[favorite.id] ?? favorite.sidebarItemID else { return }
+        await moveSidebarItem(itemID: itemID, by: offset)
+    }
+
+    /// Move any Finder sidebar row (managed or unmanaged) one place up (-1) or
+    /// down (+1) and immediately refresh the live snapshot and saved order.
+    func moveSidebarItem(itemID: UInt32, by offset: Int) async {
         let result: (failure: String?, liveRows: [SidebarItem]?) = await enqueue {
             if let failure = SidebarReconciler.move(itemID: itemID, by: offset) {
                 return (failure, nil)
