@@ -122,7 +122,49 @@ final class FavoriteSyncCoordinator: ObservableObject {
     /// never interleave its snapshot/mutate cycle with a running reconcile.
     private var pipeline: Task<Void, Never>?
 
-    private init() {}
+    private var workspaceObservers: [NSObjectProtocol] = []
+
+    private init() {
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] notification in
+                let volumeURL = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
+                Task { @MainActor [weak self] in
+                    await self?.handleVolumeMounted(at: volumeURL)
+                }
+            }
+        )
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.handleSystemWake()
+                }
+            }
+        )
+    }
+
+    private func handleVolumeMounted(at volumeURL: URL?) async {
+        guard !deferForMigrationConsent() else { return }
+        if let volumePath = volumeURL?.path {
+            let prefix = volumePath.hasSuffix("/") ? volumePath : volumePath + "/"
+            let hasMatchingFavorite = configManager.config.enabledFavorites.contains { favorite in
+                let path = favorite.expandedFolderPath
+                return path == volumePath || path.hasPrefix(prefix)
+            }
+            guard hasMatchingFavorite else { return }
+        }
+        await syncAll(force: false)
+    }
+
+    private func handleSystemWake() async {
+        guard !deferForMigrationConsent() else { return }
+        let hasRestorableFavorite = configManager.config.enabledFavorites.contains { favorite in
+            guard !favorite.locationsOnly, boundItems[favorite.id] == nil else { return false }
+            return FileManager.default.fileExists(atPath: favorite.expandedFolderPath)
+        }
+        guard hasRestorableFavorite else { return }
+        await syncAll(force: false)
+    }
 
     // MARK: - Entry points
 
