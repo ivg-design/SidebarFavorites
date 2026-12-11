@@ -38,6 +38,7 @@ struct MenuBarView: View {
         Divider()
 
         Button("Open SidebarFavorites...") {
+            NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
             openWindow(id: "main")
         }
@@ -51,9 +52,15 @@ struct MenuBarView: View {
             SettingsLink {
                 Text("Preferences...")
             }
+            .simultaneousGesture(TapGesture().onEnded {
+                NSApp.setActivationPolicy(.regular)
+                NSApp.activate(ignoringOtherApps: true)
+            })
             .keyboardShortcut(",", modifiers: .command)
         } else {
             Button("Preferences...") {
+                NSApp.setActivationPolicy(.regular)
+                NSApp.activate(ignoringOtherApps: true)
                 NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
             }
             .keyboardShortcut(",", modifiers: .command)

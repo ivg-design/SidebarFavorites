@@ -11,6 +11,7 @@ struct SettingsView: View {
     // doesn't) without depending on when SwiftUI happens to deliver onChange.
     @State private var systemLaunchAtLogin = false
     @State private var showInMenuBar: Bool = true
+    @State private var launchInBackground: Bool = false
 
     @State private var settingsErrorMessage: String?
     @State private var removeAllSidebarIconsMessage: String?
@@ -49,7 +50,18 @@ struct SettingsView: View {
                 }
 
                 Toggle("Show in Menu Bar", isOn: $showInMenuBar)
-                    .onChange(of: showInMenuBar) { _ in
+                    .onChange(of: showInMenuBar) { newValue in
+                        if !newValue {
+                            launchInBackground = false
+                        }
+                        updateSettings()
+                    }
+
+                Toggle("Start in Background (Menu Bar Only)", isOn: $launchInBackground)
+                    .onChange(of: launchInBackground) { newValue in
+                        if newValue {
+                            showInMenuBar = true
+                        }
                         updateSettings()
                     }
             }
@@ -144,6 +156,7 @@ struct SettingsView: View {
         .onExitCommand { NSApp.keyWindow?.close() }
         .onAppear {
             showInMenuBar = configManager.config.settings.showInMenuBar
+            launchInBackground = configManager.config.settings.launchInBackground
             syncLaunchAtLoginFromSystem()
             refreshHelperStatuses()
         }
@@ -379,7 +392,8 @@ struct SettingsView: View {
         do {
             var settings = configManager.config.settings
             settings.showInMenuBar = showInMenuBar
-                try configManager.updateSettings(settings)
+            settings.launchInBackground = launchInBackground
+            try configManager.updateSettings(settings)
         } catch {
             settingsErrorMessage = "Couldn't save settings: \(error.localizedDescription)"
         }
