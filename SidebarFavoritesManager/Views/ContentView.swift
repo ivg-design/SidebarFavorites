@@ -269,10 +269,33 @@ struct ContentView: View {
         .background(Color.accentColor.opacity(0.08))
     }
 
+    private var orderedFavorites: [Favorite] {
+        let byID = Dictionary(
+            configManager.config.favorites.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var result: [Favorite] = []
+        var seen: Set<UUID> = []
+
+        for slot in configManager.config.sidebarOrder {
+            guard case .favorite(let id) = slot,
+                  let favorite = byID[id],
+                  seen.insert(id).inserted else {
+                continue
+            }
+            result.append(favorite)
+        }
+
+        for favorite in configManager.config.favorites where seen.insert(favorite.id).inserted {
+            result.append(favorite)
+        }
+        return result
+    }
+
     private var favoritesList: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                ForEach(configManager.config.favorites) { favorite in
+                ForEach(orderedFavorites) { favorite in
                     FavoriteRow(
                         favorite: favorite,
                         inSidebar: coordinator.boundItems[favorite.id] != nil,

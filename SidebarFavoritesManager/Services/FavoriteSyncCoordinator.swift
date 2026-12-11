@@ -43,6 +43,9 @@ final class FavoriteSyncCoordinator: ObservableObject {
     /// live. Drives the row's "In Sidebar" status.
     @Published private(set) var boundItems: [UUID: UInt32] = [:]
 
+    /// Live snapshot of Finder's Favorites list in exact sidebar order.
+    @Published private(set) var sidebarRows: [SidebarItem] = []
+
     /// True when Finder is drawing something the app has since changed, so it has
     /// to relaunch before the sidebar is correct.
     ///
@@ -334,8 +337,30 @@ final class FavoriteSyncCoordinator: ObservableObject {
     /// with reconcile passes, which snapshot and then write.
     func moveInSidebar(_ favorite: Favorite, by offset: Int) async {
         guard let itemID = boundItems[favorite.id] ?? favorite.sidebarItemID else { return }
-        if let failure = await enqueue({ SidebarReconciler.move(itemID: itemID, by: offset) }) {
+        let result: (failure: String?, liveRows: [SidebarItem]?) = await enqueue {
+            if let failure = SidebarReconciler.move(itemID: itemID, by: offset) {
+                return (failure, nil)
+            }
+            return (nil, try? SidebarItemManager.shared.snapshot())
+        }
+        if let failure = result.failure {
             report(error: failure)
+            return
+        }
+        if let liveRows = result.liveRows {
+            sidebarRows = liveRows
+            let activeFavorites = Set(
+                configManager.config.favorites
+                    .filter { $0.enabled && !$0.locationsOnly }
+                    .map(\.id)
+            )
+            let updatedOrder = SidebarReconciler.mergedSidebarOrder(
+                previous: configManager.config.sidebarOrder,
+                liveRows: liveRows,
+                boundItems: boundItems,
+                activeFavorites: activeFavorites
+            )
+            try? configManager.setSidebarOrder(updatedOrder)
         }
     }
 
@@ -710,6 +735,9 @@ final class FavoriteSyncCoordinator: ObservableObject {
         }
         collected += applyBindings(rows.bindings)
         boundItems = rows.boundItems
+        if let liveRows = rows.sidebarRows {
+            sidebarRows = liveRows
+        }
         if let updatedOrder = rows.sidebarOrder {
             do {
                 try configManager.setSidebarOrder(updatedOrder)
@@ -886,6 +914,7 @@ private struct RowOutcome: Sendable {
     var bindings: [BindingUpdate] = []
     var warnings: [String] = []
     var boundItems: [UUID: UInt32] = [:]
+    var sidebarRows: [SidebarItem]?
     var sidebarOrder: [Config.SidebarOrderSlot]?
     var needsFinderRestart = false
     /// Non-nil when the list itself could not be read.
@@ -1032,6 +1061,7 @@ private enum SidebarReconciler {
         }
 
         if let liveRows = try? SidebarItemManager.shared.snapshot() {
+            outcome.sidebarRows = liveRows
             let activeFavorites = Set(favorites.filter { $0.enabled && !$0.locationsOnly }.map(\.id))
             outcome.sidebarOrder = mergedSidebarOrder(
                 previous: savedOrder,

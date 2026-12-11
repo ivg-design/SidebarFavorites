@@ -95,6 +95,20 @@ struct FavoriteRow: View {
                 HStack(spacing: 8) {
                     // A spacer has no folder worth revealing and nothing to edit.
                     if !favorite.isSpacer {
+                        if let onMove, inSidebar {
+                            Button(action: { onMove(-1) }) {
+                                Image(systemName: "chevron.up")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Move up one place in Finder's sidebar")
+
+                            Button(action: { onMove(1) }) {
+                                Image(systemName: "chevron.down")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Move down one place in Finder's sidebar")
+                        }
+
                         Button(action: onReveal) {
                             Image(systemName: "folder")
                         }
