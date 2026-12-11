@@ -639,10 +639,13 @@ final class FavoriteSyncCoordinator: ObservableObject {
             return current
         }
 
+        let savedOrder = configManager.config.sidebarOrder
+
         phase = .reconciling
         let rows = await enqueue {
             SidebarReconciler.reconcile(
                 favorites: reconciled,
+                savedOrder: savedOrder,
                 reason: reason
             ) { update in
                 // Checkpoint: a binding for a row we have just inserted reaches
@@ -665,6 +668,13 @@ final class FavoriteSyncCoordinator: ObservableObject {
         }
         collected += applyBindings(rows.bindings)
         boundItems = rows.boundItems
+        if let updatedOrder = rows.sidebarOrder {
+            do {
+                try configManager.setSidebarOrder(updatedOrder)
+            } catch {
+                collected.append("Couldn't save the sidebar order: \(error.localizedDescription)")
+            }
+        }
 
         // 4. Never restart Finder as a side effect of a reconcile - a reconcile can
         //    be triggered by launching the window or saving an unrelated edit, and
@@ -834,6 +844,7 @@ private struct RowOutcome: Sendable {
     var bindings: [BindingUpdate] = []
     var warnings: [String] = []
     var boundItems: [UUID: UInt32] = [:]
+    var sidebarOrder: [Config.SidebarOrderSlot]?
     var needsFinderRestart = false
     /// Non-nil when the list itself could not be read.
     var error: String?
@@ -894,6 +905,7 @@ private enum SidebarReconciler {
     /// returned in `outcome` for the caller's own idempotent write at the end.
     static func reconcile(
         favorites: [Favorite],
+        savedOrder: [Config.SidebarOrderSlot] = [],
         reason: ReconcileReason = .sync,
         checkpoint: @Sendable (BindingUpdate) -> Void = { _ in }
     ) -> RowOutcome {
@@ -902,9 +914,20 @@ private enum SidebarReconciler {
         guard var rows = snapshot(into: &outcome) else { return outcome }
 
         // The order the user arranged. Finder owns it; this pass must never change
-        // it, only append rows it genuinely inserts (#24). Checked at the end.
+        // it, only append rows it genuinely inserts (#24) or restore a pruned row
+        // back to its remembered slot. Checked at the end.
         let orderAtStart = rows.map(\.itemID)
         defer { logOrderChanges(since: orderAtStart) }
+
+        // Pre-seed known favorite -> itemID bindings from the initial snapshot so
+        // restoring a missing favorite can anchor on a surviving favorite even if
+        // that neighbor appears later in config.json order.
+        var knownBindings: [UUID: UInt32] = [:]
+        for favorite in favorites where favorite.enabled && !favorite.locationsOnly {
+            if let itemID = match(favorite, in: rows).row?.itemID {
+                knownBindings[favorite.id] = itemID
+            }
+        }
 
         // Finder's Favorites list de-duplicates by URL, so two favorites pointing at
         // the same folder resolve to ONE row - while `assignMissingOSTypes`
@@ -942,16 +965,38 @@ private enum SidebarReconciler {
                     continue
                 }
 
-                apply(favorite: favorite, osType: osType, match: match, reason: reason, rows: &rows, outcome: &outcome, checkpoint: checkpoint)
+                apply(
+                    favorite: favorite,
+                    osType: osType,
+                    match: match,
+                    savedOrder: savedOrder,
+                    knownBindings: knownBindings,
+                    reason: reason,
+                    rows: &rows,
+                    outcome: &outcome,
+                    checkpoint: checkpoint
+                )
 
                 // Covers the insert path too, where `apply` lands on a row that was
                 // not in `match`. Every branch that touches a row records it here.
                 if let bound = outcome.boundItems[favorite.id] {
                     claimedRows.insert(bound)
+                    knownBindings[favorite.id] = bound
                 }
             } else if !favorite.enabled {
                 withdraw(favorite: favorite, row: match.row, rows: &rows, outcome: &outcome)
+                knownBindings.removeValue(forKey: favorite.id)
             }
+        }
+
+        if let liveRows = try? SidebarItemManager.shared.snapshot() {
+            let activeFavorites = Set(favorites.filter { $0.enabled && !$0.locationsOnly }.map(\.id))
+            outcome.sidebarOrder = mergedSidebarOrder(
+                previous: savedOrder,
+                liveRows: liveRows,
+                boundItems: outcome.boundItems,
+                activeFavorites: activeFavorites
+            )
         }
 
         return outcome
@@ -1041,6 +1086,8 @@ private enum SidebarReconciler {
         favorite: Favorite,
         osType: String,
         match: RowMatch,
+        savedOrder: [Config.SidebarOrderSlot],
+        knownBindings: [UUID: UInt32],
         reason: ReconcileReason = .sync,
         rows: inout [SidebarItem],
         outcome: inout RowOutcome,
@@ -1097,6 +1144,16 @@ private enum SidebarReconciler {
                    let index = rows.firstIndex(where: { $0.itemID == inserted.itemID }) {
                     restorePosition(of: inserted, url: favorite.folderURL, originalIndex: index,
                                     rows: rows, favoriteName: favorite.listTitle, outcome: &outcome)
+                } else if result.preexisting == nil,
+                          let anchor = rememberedAnchor(for: favorite.id, in: savedOrder, rows: rows, knownBindings: knownBindings) {
+                    // A previously-seen favorite (e.g. a network share that was pruned
+                    // while unmounted) gets placed back in its remembered slot instead
+                    // of staying at the bottom.
+                    do {
+                        try manager.place(url: favorite.folderURL, displayName: inserted.displayName, after: anchor)
+                    } catch {
+                        outcome.warnings.append("Restored '\(favorite.listTitle)' to the sidebar, but couldn't put it back in its previous position: \(error.localizedDescription)")
+                    }
                 }
                 store(inserted, in: &rows)
 
@@ -1342,6 +1399,88 @@ private enum SidebarReconciler {
         } catch {
             outcome.warnings.append("The sidebar row for '\(favoriteName)' moved to the bottom of the sidebar and couldn't be put back: \(error.localizedDescription). Drag it back into place in Finder.")
         }
+    }
+
+    /// Find the `afterItemID` anchor to restore a previously-seen favorite back
+    /// to its remembered position in `savedOrder`.
+    ///
+    /// Returns `nil` when `favoriteID` has no entry in `savedOrder` (e.g. a brand
+    /// new favorite, which should stay appended at the bottom). Returns
+    /// `.some(nil)` when it was remembered and every preceding item is gone (place
+    /// first), or `.some(itemID)` for the nearest surviving predecessor.
+    private static func rememberedAnchor(
+        for favoriteID: UUID,
+        in savedOrder: [Config.SidebarOrderSlot],
+        rows: [SidebarItem],
+        knownBindings: [UUID: UInt32]
+    ) -> UInt32?? {
+        guard let targetIndex = savedOrder.firstIndex(of: .favorite(favoriteID)) else {
+            return nil
+        }
+        let liveIDs = Set(rows.map(\.itemID))
+        for slot in savedOrder[..<targetIndex].reversed() {
+            switch slot {
+            case .favorite(let prevFavoriteID):
+                if let itemID = knownBindings[prevFavoriteID], liveIDs.contains(itemID) {
+                    return .some(itemID)
+                }
+            case .unmanaged(let prevItemID):
+                if liveIDs.contains(prevItemID) {
+                    return .some(prevItemID)
+                }
+            }
+        }
+        return .some(nil)
+    }
+
+    /// Merge the live Finder sidebar order with `previous` so temporarily missing
+    /// favorites (e.g. unmounted network shares) keep their relative slot while
+    /// any user drag-reordering of present rows is adopted immediately.
+    static func mergedSidebarOrder(
+        previous: [Config.SidebarOrderSlot],
+        liveRows: [SidebarItem],
+        boundItems: [UUID: UInt32],
+        activeFavorites: Set<UUID>
+    ) -> [Config.SidebarOrderSlot] {
+        var favoriteByItemID: [UInt32: UUID] = [:]
+        for (favoriteID, itemID) in boundItems {
+            favoriteByItemID[itemID] = favoriteID
+        }
+
+        var result: [Config.SidebarOrderSlot] = liveRows.map { row in
+            if let favoriteID = favoriteByItemID[row.itemID] {
+                return .favorite(favoriteID)
+            }
+            return .unmanaged(row.itemID)
+        }
+
+        var presentFavorites = Set<UUID>()
+        for slot in result {
+            if case .favorite(let id) = slot {
+                presentFavorites.insert(id)
+            }
+        }
+
+        for (index, slot) in previous.enumerated() {
+            guard case .favorite(let missingID) = slot,
+                  activeFavorites.contains(missingID),
+                  !presentFavorites.contains(missingID) else {
+                continue
+            }
+
+            // Walk backwards in `previous` to find the nearest predecessor already in `result`.
+            var insertIndex = 0
+            for prevSlot in previous[..<index].reversed() {
+                if let existingIndex = result.firstIndex(of: prevSlot) {
+                    insertIndex = existingIndex + 1
+                    break
+                }
+            }
+            result.insert(.favorite(missingID), at: insertIndex)
+            presentFavorites.insert(missingID)
+        }
+
+        return result
     }
 
     /// Rewrite a row that already carries the right code, so Finder redraws it.
