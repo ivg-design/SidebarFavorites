@@ -65,29 +65,15 @@ struct FavoriteRow: View {
 
             Spacer()
 
-            // Status and actions
-            // Finder cannot drag a blank row, so a spacer is moved from here - and
-            // the arrows stay on screen, not behind a hover, so that is obvious.
-            if favorite.isSpacer, let onMove {
-                HStack(spacing: 4) {
-                    Button(action: { onMove(-1) }) {
-                        Image(systemName: "chevron.up")
-                    }
-                    .help("Move this spacer up one place in Finder's sidebar")
-
-                    Button(action: { onMove(1) }) {
-                        Image(systemName: "chevron.down")
-                    }
-                    .help("Move this spacer down one place in Finder's sidebar")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!inSidebar)
+            // Status and actions — every row shares the same three right-hand
+            // columns (move chevrons, status/hover actions, toggle) so chevrons
+            // align vertically across managed, spacer, and unmanaged rows.
+            if let onMove {
+                SidebarMoveButtons(enabled: inSidebar, onMove: onMove)
             }
 
-            // The status and the hover actions share one slot, sized to the wider
-            // of the two and swapped by opacity, so nothing to their left - a
-            // spacer's arrows above all - shifts when the pointer enters the row.
+            // The status and the hover actions share one slot, sized to a fixed
+            // minimum width and swapped by opacity, so nothing shifts on hover.
             ZStack(alignment: .trailing) {
                 statusIndicator
                     .opacity(isHovering ? 0 : 1)
@@ -95,20 +81,6 @@ struct FavoriteRow: View {
                 HStack(spacing: 8) {
                     // A spacer has no folder worth revealing and nothing to edit.
                     if !favorite.isSpacer {
-                        if let onMove, inSidebar {
-                            Button(action: { onMove(-1) }) {
-                                Image(systemName: "chevron.up")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Move up one place in Finder's sidebar")
-
-                            Button(action: { onMove(1) }) {
-                                Image(systemName: "chevron.down")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Move down one place in Finder's sidebar")
-                        }
-
                         Button(action: onReveal) {
                             Image(systemName: "folder")
                         }
@@ -133,6 +105,7 @@ struct FavoriteRow: View {
                 .allowsHitTesting(isHovering)
                 .accessibilityHidden(!isHovering)
             }
+            .frame(minWidth: 74, alignment: .trailing)
 
             // Enable/disable toggle
             Toggle("", isOn: Binding(
@@ -203,6 +176,28 @@ struct FavoriteRow: View {
     }
 }
 
+struct SidebarMoveButtons: View {
+    let enabled: Bool
+    let onMove: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: { onMove(-1) }) {
+                Image(systemName: "chevron.up")
+            }
+            .help("Move up one place in Finder's sidebar")
+
+            Button(action: { onMove(1) }) {
+                Image(systemName: "chevron.down")
+            }
+            .help("Move down one place in Finder's sidebar")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(!enabled)
+    }
+}
+
 /// A native or user-added Finder Favorites row that is not yet managed by
 /// SidebarFavorites Manager. Shown muted in the main list so users see the
 /// full Finder order and can adopt/manage any item with one click.
@@ -222,7 +217,7 @@ struct UnmanagedSidebarRow: View {
                     .frame(width: 40, height: 40)
 
                 Image(systemName: "folder")
-                    .font(.system(size: 18))
+                    .font(.system(size: 20))
                     .foregroundColor(.secondary)
             }
 
@@ -242,11 +237,13 @@ struct UnmanagedSidebarRow: View {
 
             Spacer()
 
+            SidebarMoveButtons(enabled: true, onMove: onMove)
+
             ZStack(alignment: .trailing) {
                 HStack(spacing: 4) {
                     Circle()
                         .fill(Color.secondary.opacity(0.5))
-                        .frame(width: 6, height: 6)
+                        .frame(width: 8, height: 8)
                     Text("Finder")
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -254,18 +251,6 @@ struct UnmanagedSidebarRow: View {
                 .opacity(isHovering ? 0 : 1)
 
                 HStack(spacing: 8) {
-                    Button(action: { onMove(-1) }) {
-                        Image(systemName: "chevron.up")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Move up one place in Finder's sidebar")
-
-                    Button(action: { onMove(1) }) {
-                        Image(systemName: "chevron.down")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Move down one place in Finder's sidebar")
-
                     if item.location != nil {
                         Button(action: onReveal) {
                             Image(systemName: "folder")
@@ -285,12 +270,23 @@ struct UnmanagedSidebarRow: View {
                 .allowsHitTesting(isHovering)
                 .accessibilityHidden(!isHovering)
             }
+            .frame(minWidth: 74, alignment: .trailing)
+
+            // Reserve exact switch width so move chevrons align with managed rows.
+            Toggle("", isOn: .constant(false))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .hidden()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(isHovering ? Color.primary.opacity(0.03) : Color.clear)
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+        .background(isHovering ? Color(NSColor.selectedContentBackgroundColor).opacity(0.3) : Color.clear)
         .contentShape(Rectangle())
-        .onHover { isHovering = $0 }
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.15)) {
+                isHovering = hovering
+            }
+        }
     }
 }
 
