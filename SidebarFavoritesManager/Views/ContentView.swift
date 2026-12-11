@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var showingError = false
     @State private var errorMessage = ""
     @State private var deletingFavoriteIDs: Set<UUID> = []
+    @State private var dropTargetRowID: String?
     @State private var warningsExpanded = false
     @State private var showingSpacerNotice = false
     // Once the user has read the spacer notice and asked not to see it again.
@@ -319,48 +320,85 @@ struct ContentView: View {
     }
 
     private var favoritesList: some View {
-        List {
-            ForEach(displayRows) { entry in
-                Group {
-                    switch entry {
-                    case .managed(let favorite):
-                        FavoriteRow(
-                            favorite: favorite,
-                            inSidebar: coordinator.boundItems[favorite.id] != nil,
-                            isAdopted: favorite.sidebarProvenance == .adopted,
-                            onEdit: { openEditor(favorite.id.uuidString) },
-                            onDelete: { favoritePendingDeletion = favorite },
-                            onToggle: { toggleFavorite(favorite) },
-                            onReveal: { coordinator.revealInFinder(favorite.folderPath) }
-                        )
-                        // Reconciling a delete can take a moment (helper rebuild, sidebar
-                        // patch, possible Finder restart); disable the row's controls while
-                        // it's in flight so a double-delete or an edit mid-removal can't race.
-                        .disabled(deletingFavoriteIDs.contains(favorite.id))
-                    case .unmanaged(let item):
-                        UnmanagedSidebarRow(
-                            item: item,
-                            onManage: {
-                                if let path = item.location {
-                                    openEditor(FavoriteEditorWindow.newPathPrefix + path)
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(displayRows) { entry in
+                    let isMovable = sidebarItemID(for: entry) != nil
+                    VStack(spacing: 0) {
+                        if dropTargetRowID == entry.id {
+                            Rectangle()
+                                .fill(Color.accentColor)
+                                .frame(height: 2)
+                        }
+
+                        switch entry {
+                        case .managed(let favorite):
+                            FavoriteRow(
+                                favorite: favorite,
+                                inSidebar: coordinator.boundItems[favorite.id] != nil,
+                                isAdopted: favorite.sidebarProvenance == .adopted,
+                                onEdit: { openEditor(favorite.id.uuidString) },
+                                onDelete: { favoritePendingDeletion = favorite },
+                                onToggle: { toggleFavorite(favorite) },
+                                onReveal: { coordinator.revealInFinder(favorite.folderPath) }
+                            )
+                            // Reconciling a delete can take a moment (helper rebuild, sidebar
+                            // patch, possible Finder restart); disable the row's controls while
+                            // it's in flight so a double-delete or an edit mid-removal can't race.
+                            .disabled(deletingFavoriteIDs.contains(favorite.id))
+                        case .unmanaged(let item):
+                            UnmanagedSidebarRow(
+                                item: item,
+                                onManage: {
+                                    if let path = item.location {
+                                        openEditor(FavoriteEditorWindow.newPathPrefix + path)
+                                    }
+                                },
+                                onReveal: {
+                                    if let path = item.location {
+                                        coordinator.revealInFinder(path)
+                                    }
                                 }
-                            },
-                            onReveal: {
-                                if let path = item.location {
-                                    coordinator.revealInFinder(path)
-                                }
-                            }
-                        )
+                            )
+                        }
+
+                        Divider()
+                    }
+                    .draggable(entry.id) {
+                        Text(displayTitle(for: entry))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .dropDestination(for: String.self) { items, _ in
+                        guard isMovable,
+                              let draggedID = items.first,
+                              let sourceIndex = displayRows.firstIndex(where: { $0.id == draggedID }),
+                              let targetIndex = displayRows.firstIndex(where: { $0.id == entry.id }),
+                              sourceIndex != targetIndex else {
+                            return false
+                        }
+                        let destination = sourceIndex < targetIndex ? targetIndex + 1 : targetIndex
+                        handleMove(from: IndexSet(integer: sourceIndex), to: destination)
+                        return true
+                    } isTargeted: { targeted in
+                        guard isMovable else { return }
+                        if targeted {
+                            dropTargetRowID = entry.id
+                        } else if dropTargetRowID == entry.id {
+                            dropTargetRowID = nil
+                        }
                     }
                 }
-                .listRowInsets(EdgeInsets())
-                .listRowSeparator(.visible)
-                .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-                .moveDisabled(sidebarItemID(for: entry) == nil)
             }
-            .onMove(perform: handleMove)
         }
-        .listStyle(.plain)
+    }
+
+    private func displayTitle(for entry: SidebarDisplayRow) -> String {
+        switch entry {
+        case .managed(let favorite): return favorite.listTitle
+        case .unmanaged(let item): return item.displayName
+        }
     }
 
     private func sidebarItemID(for entry: SidebarDisplayRow) -> UInt32? {
