@@ -19,6 +19,10 @@ struct FavoriteRow: View {
             // Icon
             ZStack {
                 RoundedRectangle(cornerRadius: 8)
+                    .fill(.background)
+                    .frame(width: 40, height: 40)
+
+                RoundedRectangle(cornerRadius: 8)
                     .fill(Color.accentColor.opacity(0.1))
                     .frame(width: 40, height: 40)
 
@@ -111,7 +115,16 @@ struct FavoriteRow: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
-        .background(isHovering ? Color(NSColor.selectedContentBackgroundColor).opacity(0.3) : Color.clear)
+        .background {
+            ZStack {
+                if favorite.isSpacer {
+                    SpacerPinstripeBackground()
+                }
+                if isHovering {
+                    Color(NSColor.selectedContentBackgroundColor).opacity(0.3)
+                }
+            }
+        }
         .contentShape(Rectangle())
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.15)) {
@@ -167,6 +180,26 @@ struct FavoriteRow: View {
         } else {
             Image(systemName: favorite.iconValue)
         }
+    }
+}
+
+/// Subtle diagonal accent-tinted pinstripe background to visually distinguish
+/// spacer rows from folder rows while staying consistent with the app's accent color.
+private struct SpacerPinstripeBackground: View {
+    var body: some View {
+        Canvas { context, size in
+            let step: CGFloat = 12
+            let height = size.height
+            var path = Path()
+            var x = -height
+            while x < size.width + height {
+                path.move(to: CGPoint(x: x, y: height))
+                path.addLine(to: CGPoint(x: x + height, y: 0))
+                x += step
+            }
+            context.stroke(path, with: .color(.accentColor.opacity(0.09)), lineWidth: 3)
+        }
+        .clipped()
     }
 }
 

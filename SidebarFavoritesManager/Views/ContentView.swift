@@ -59,14 +59,6 @@ struct ContentView: View {
 
             Divider()
 
-            // Spacers are the one thing positioned from here rather than in Finder,
-            // so while one is in the sidebar the window says so, pointing at the
-            // arrows. No spacer, no notice.
-            if configManager.config.favorites.contains(where: { $0.isSpacer && $0.enabled }) {
-                spacerMoveNotice
-                Divider()
-            }
-
             // Favorites list
             if configManager.config.favorites.isEmpty && coordinator.sidebarRows.isEmpty {
                 emptyState
@@ -255,20 +247,6 @@ struct ContentView: View {
         .padding()
     }
 
-    private var spacerMoveNotice: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: "arrow.up.arrow.down")
-                .foregroundColor(.accentColor)
-            Text("Finder can't drag a spacer. To move one, use the \(Image(systemName: "chevron.up")) \(Image(systemName: "chevron.down")) arrows on its row below - each click moves it one place in Finder's sidebar.")
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal)
-        .padding(.vertical, 8)
-        .background(Color.accentColor.opacity(0.08))
-    }
-
     private var orderedFavorites: [Favorite] {
         let byID = Dictionary(
             configManager.config.favorites.map { ($0.id, $0) },
@@ -377,6 +355,7 @@ struct ContentView: View {
                 }
                 .listRowInsets(EdgeInsets())
                 .listRowSeparator(.visible)
+                .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                 .moveDisabled(sidebarItemID(for: entry) == nil)
             }
             .onMove(perform: handleMove)
