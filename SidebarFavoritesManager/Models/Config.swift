@@ -20,21 +20,66 @@ struct Config: Codable {
     /// bumped on every rebuild so LaunchServices sees a new record.
     var helperGeneration: Int = 1
 
+    /// Last-seen Finder Favorites sidebar order, used to restore pruned rows
+    /// (e.g. unmounted network shares) back to their previous position instead
+    /// of appending them at the bottom.
+    var sidebarOrder: [SidebarOrderSlot] = []
+
+    /// One slot in the user's last-seen Finder Favorites sidebar order.
+    enum SidebarOrderSlot: Codable, Equatable, Sendable {
+        case favorite(UUID)
+        case unmanaged(UInt32)
+
+        private enum CodingKeys: String, CodingKey {
+            case favoriteID
+            case itemID
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            if let favoriteID = try container.decodeIfPresent(UUID.self, forKey: .favoriteID) {
+                self = .favorite(favoriteID)
+            } else if let itemID = try container.decodeIfPresent(UInt32.self, forKey: .itemID) {
+                self = .unmanaged(itemID)
+            } else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(
+                        codingPath: decoder.codingPath,
+                        debugDescription: "SidebarOrderSlot requires favoriteID or itemID"
+                    )
+                )
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            switch self {
+            case .favorite(let id):
+                try container.encode(id, forKey: .favoriteID)
+            case .unmanaged(let id):
+                try container.encode(id, forKey: .itemID)
+            }
+        }
+    }
+
     struct Settings: Codable {
         var launchAtLogin: Bool = false
         var showInMenuBar: Bool = true
+        var launchInBackground: Bool = false
         var signingIdentity: SigningIdentity = .automatic
 
         // Custom coding keys to handle older config files without signingIdentity
         enum CodingKeys: String, CodingKey {
             case launchAtLogin
             case showInMenuBar
+            case launchInBackground
             case signingIdentity
         }
 
-        init(launchAtLogin: Bool = false, showInMenuBar: Bool = true, signingIdentity: SigningIdentity = .automatic) {
+        init(launchAtLogin: Bool = false, showInMenuBar: Bool = true, launchInBackground: Bool = false, signingIdentity: SigningIdentity = .automatic) {
             self.launchAtLogin = launchAtLogin
             self.showInMenuBar = showInMenuBar
+            self.launchInBackground = launchInBackground
             self.signingIdentity = signingIdentity
         }
 
@@ -42,6 +87,7 @@ struct Config: Codable {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
             showInMenuBar = try container.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? true
+            launchInBackground = try container.decodeIfPresent(Bool.self, forKey: .launchInBackground) ?? false
             signingIdentity = try container.decodeIfPresent(SigningIdentity.self, forKey: .signingIdentity) ?? .automatic
         }
     }
@@ -52,6 +98,7 @@ struct Config: Codable {
         case settings
         case helperDigest
         case helperGeneration
+        case sidebarOrder
     }
 
     init(
@@ -59,13 +106,15 @@ struct Config: Codable {
         settings: Settings = Settings(),
         version: Int = Config.currentVersion,
         helperDigest: String? = nil,
-        helperGeneration: Int = 1
+        helperGeneration: Int = 1,
+        sidebarOrder: [SidebarOrderSlot] = []
     ) {
         self.version = version
         self.favorites = favorites
         self.settings = settings
         self.helperDigest = helperDigest
         self.helperGeneration = helperGeneration
+        self.sidebarOrder = sidebarOrder
     }
 
     /// Decodes tolerantly so a 0.6.0 config.json - which has no `version` when
@@ -79,6 +128,7 @@ struct Config: Codable {
         settings = try container.decodeIfPresent(Settings.self, forKey: .settings) ?? Settings()
         helperDigest = try container.decodeIfPresent(String.self, forKey: .helperDigest)
         helperGeneration = try container.decodeIfPresent(Int.self, forKey: .helperGeneration) ?? 1
+        sidebarOrder = try container.decodeIfPresent([SidebarOrderSlot].self, forKey: .sidebarOrder) ?? []
     }
 
     /// Returns enabled favorites only

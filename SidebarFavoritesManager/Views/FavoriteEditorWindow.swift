@@ -13,6 +13,7 @@ import SwiftUI
 /// UUID would arrive as a double optional. `newFavoriteToken` means "add".
 struct FavoriteEditorWindow: View {
     static let newFavoriteToken = "new"
+    static let newPathPrefix = "path:"
 
     let token: String
 
@@ -23,13 +24,22 @@ struct FavoriteEditorWindow: View {
     /// The favorite being edited, read live from the config: the window may have
     /// been left open while a reconcile rewrote the binding underneath it.
     private var favorite: Favorite? {
-        guard token != Self.newFavoriteToken, let id = UUID(uuidString: token) else { return nil }
+        guard token != Self.newFavoriteToken,
+              !token.hasPrefix(Self.newPathPrefix),
+              let id = UUID(uuidString: token) else { return nil }
         return configManager.getFavorite(id: id)
+    }
+
+    private var initialFolderPath: String? {
+        guard token.hasPrefix(Self.newPathPrefix) else { return nil }
+        let path = String(token.dropFirst(Self.newPathPrefix.count))
+        return path.isEmpty ? nil : path
     }
 
     var body: some View {
         AddEditFavoriteSheet(
             favorite: favorite,
+            initialFolderPath: initialFolderPath,
             onApply: { updated in await persist(updated, restartFinder: true) }
         ) { updated in
             Task { _ = await persist(updated, restartFinder: false) }

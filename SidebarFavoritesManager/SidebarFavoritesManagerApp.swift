@@ -7,6 +7,7 @@ import ServiceManagement
 @main
 #endif
 struct SidebarFavoritesManagerApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var configManager = ConfigManager.shared
     @StateObject private var coordinator = FavoriteSyncCoordinator.shared
     @State private var showingAddSheet = false
@@ -72,6 +73,77 @@ struct AppCommands: Commands {
                 openWindow(id: "editor", value: FavoriteEditorWindow.newFavoriteToken)
             }
             .keyboardShortcut("n", modifiers: .command)
+        }
+    }
+}
+
+/// Manages background-only startup and Dock icon visibility when
+/// `settings.launchInBackground` is enabled.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var windowCloseObserver: NSObjectProtocol?
+    private let optionHeldAtLaunch = NSEvent.modifierFlags.contains(.option)
+
+    private var shouldRunInBackground: Bool {
+        guard !optionHeldAtLaunch else { return false }
+        let settings = ConfigManager.shared.config.settings
+        return settings.launchInBackground && settings.showInMenuBar
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        if shouldRunInBackground {
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Task { @MainActor in
+            await FavoriteSyncCoordinator.shared.bootstrap()
+            if FavoriteSyncCoordinator.shared.isShowingMigrationConsent {
+                NSApp.setActivationPolicy(.regular)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+
+        if shouldRunInBackground {
+            closeMainWindow()
+            // SwiftUI may create the initial window on the next main-loop turn.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.shouldRunInBackground,
+                      !FavoriteSyncCoordinator.shared.isShowingMigrationConsent else { return }
+                self.closeMainWindow()
+            }
+        }
+
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let closingWindow = notification.object as? NSWindow
+            Task { @MainActor [weak self] in
+                guard let self, self.shouldRunInBackground else { return }
+                let hasOtherVisibleWindows = NSApp.windows.contains {
+                    $0 !== closingWindow && $0.isVisible && $0.level == .normal
+                }
+                if !hasOtherVisibleWindows {
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+
+    private func closeMainWindow() {
+        for window in NSApp.windows where window.level == .normal {
+            window.close()
         }
     }
 }

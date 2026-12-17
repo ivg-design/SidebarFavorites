@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var showingError = false
     @State private var errorMessage = ""
     @State private var deletingFavoriteIDs: Set<UUID> = []
+    @State private var dropTargetRowID: String?
     @State private var warningsExpanded = false
     @State private var showingSpacerNotice = false
     // Once the user has read the spacer notice and asked not to see it again.
@@ -59,16 +60,8 @@ struct ContentView: View {
 
             Divider()
 
-            // Spacers are the one thing positioned from here rather than in Finder,
-            // so while one is in the sidebar the window says so, pointing at the
-            // arrows. No spacer, no notice.
-            if configManager.config.favorites.contains(where: { $0.isSpacer && $0.enabled }) {
-                spacerMoveNotice
-                Divider()
-            }
-
             // Favorites list
-            if configManager.config.favorites.isEmpty {
+            if configManager.config.favorites.isEmpty && coordinator.sidebarRows.isEmpty {
                 emptyState
             } else {
                 favoritesList
@@ -255,41 +248,181 @@ struct ContentView: View {
         .padding()
     }
 
-    private var spacerMoveNotice: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: "arrow.up.arrow.down")
-                .foregroundColor(.accentColor)
-            Text("Finder can't drag a spacer. To move one, use the \(Image(systemName: "chevron.up")) \(Image(systemName: "chevron.down")) arrows on its row below - each click moves it one place in Finder's sidebar.")
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
+    private var orderedFavorites: [Favorite] {
+        let byID = Dictionary(
+            configManager.config.favorites.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var result: [Favorite] = []
+        var seen: Set<UUID> = []
+
+        for slot in configManager.config.sidebarOrder {
+            guard case .favorite(let id) = slot,
+                  let favorite = byID[id],
+                  seen.insert(id).inserted else {
+                continue
+            }
+            result.append(favorite)
         }
-        .padding(.horizontal)
-        .padding(.vertical, 8)
-        .background(Color.accentColor.opacity(0.08))
+
+        for favorite in configManager.config.favorites where seen.insert(favorite.id).inserted {
+            result.append(favorite)
+        }
+        return result
+    }
+
+    private enum SidebarDisplayRow: Identifiable {
+        case managed(Favorite)
+        case unmanaged(SidebarItem)
+
+        var id: String {
+            switch self {
+            case .managed(let favorite):
+                return favorite.id.uuidString
+            case .unmanaged(let item):
+                return "unmanaged-\(item.itemID)"
+            }
+        }
+    }
+
+    private var displayRows: [SidebarDisplayRow] {
+        guard !coordinator.sidebarRows.isEmpty else {
+            return orderedFavorites.map { .managed($0) }
+        }
+
+        let favoritesByID = Dictionary(
+            configManager.config.favorites.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var favoriteByItemID: [UInt32: Favorite] = [:]
+        for (favID, itemID) in coordinator.boundItems {
+            if let fav = favoritesByID[favID] {
+                favoriteByItemID[itemID] = fav
+            }
+        }
+
+        var result: [SidebarDisplayRow] = []
+        var seen: Set<UUID> = []
+
+        for row in coordinator.sidebarRows {
+            if let favorite = favoriteByItemID[row.itemID] {
+                result.append(.managed(favorite))
+                seen.insert(favorite.id)
+            } else {
+                result.append(.unmanaged(row))
+            }
+        }
+
+        for favorite in orderedFavorites where !seen.contains(favorite.id) {
+            result.append(.managed(favorite))
+        }
+        return result
     }
 
     private var favoritesList: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                ForEach(configManager.config.favorites) { favorite in
-                    FavoriteRow(
-                        favorite: favorite,
-                        inSidebar: coordinator.boundItems[favorite.id] != nil,
-                        isAdopted: favorite.sidebarProvenance == .adopted,
-                        onEdit: { openEditor(favorite.id.uuidString) },
-                        onDelete: { favoritePendingDeletion = favorite },
-                        onToggle: { toggleFavorite(favorite) },
-                        onReveal: { coordinator.revealInFinder(favorite.folderPath) },
-                        onMove: { offset in Task { await coordinator.moveInSidebar(favorite, by: offset) } }
-                    )
-                    // Reconciling a delete can take a moment (helper rebuild, sidebar
-                    // patch, possible Finder restart); disable the row's controls while
-                    // it's in flight so a double-delete or an edit mid-removal can't race.
-                    .disabled(deletingFavoriteIDs.contains(favorite.id))
-                    Divider()
+                ForEach(displayRows) { entry in
+                    let isMovable = sidebarItemID(for: entry) != nil
+                    VStack(spacing: 0) {
+                        if dropTargetRowID == entry.id {
+                            Rectangle()
+                                .fill(Color.accentColor)
+                                .frame(height: 2)
+                        }
+
+                        switch entry {
+                        case .managed(let favorite):
+                            FavoriteRow(
+                                favorite: favorite,
+                                inSidebar: coordinator.boundItems[favorite.id] != nil,
+                                isAdopted: favorite.sidebarProvenance == .adopted,
+                                onEdit: { openEditor(favorite.id.uuidString) },
+                                onDelete: { favoritePendingDeletion = favorite },
+                                onToggle: { toggleFavorite(favorite) },
+                                onReveal: { coordinator.revealInFinder(favorite.folderPath) }
+                            )
+                            // Reconciling a delete can take a moment (helper rebuild, sidebar
+                            // patch, possible Finder restart); disable the row's controls while
+                            // it's in flight so a double-delete or an edit mid-removal can't race.
+                            .disabled(deletingFavoriteIDs.contains(favorite.id))
+                        case .unmanaged(let item):
+                            UnmanagedSidebarRow(
+                                item: item,
+                                onManage: {
+                                    if let path = item.location {
+                                        openEditor(FavoriteEditorWindow.newPathPrefix + path)
+                                    }
+                                },
+                                onReveal: {
+                                    if let path = item.location {
+                                        coordinator.revealInFinder(path)
+                                    }
+                                }
+                            )
+                        }
+
+                        Divider()
+                    }
+                    .draggable(entry.id) {
+                        Text(displayTitle(for: entry))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .dropDestination(for: String.self) { items, _ in
+                        guard isMovable,
+                              let draggedID = items.first,
+                              let sourceIndex = displayRows.firstIndex(where: { $0.id == draggedID }),
+                              let targetIndex = displayRows.firstIndex(where: { $0.id == entry.id }),
+                              sourceIndex != targetIndex else {
+                            return false
+                        }
+                        let destination = sourceIndex < targetIndex ? targetIndex + 1 : targetIndex
+                        handleMove(from: IndexSet(integer: sourceIndex), to: destination)
+                        return true
+                    } isTargeted: { targeted in
+                        guard isMovable else { return }
+                        if targeted {
+                            dropTargetRowID = entry.id
+                        } else if dropTargetRowID == entry.id {
+                            dropTargetRowID = nil
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    private func displayTitle(for entry: SidebarDisplayRow) -> String {
+        switch entry {
+        case .managed(let favorite): return favorite.listTitle
+        case .unmanaged(let item): return item.displayName
+        }
+    }
+
+    private func sidebarItemID(for entry: SidebarDisplayRow) -> UInt32? {
+        switch entry {
+        case .managed(let favorite):
+            return coordinator.boundItems[favorite.id]
+        case .unmanaged(let item):
+            return item.itemID
+        }
+    }
+
+    private func handleMove(from source: IndexSet, to destination: Int) {
+        guard let sourceIndex = source.first else { return }
+        var reordered = displayRows
+        let moved = reordered[sourceIndex]
+        guard let movedID = sidebarItemID(for: moved) else { return }
+
+        reordered.move(fromOffsets: source, toOffset: destination)
+        let newIndex = sourceIndex < destination ? destination - 1 : destination
+        guard reordered.indices.contains(newIndex) else { return }
+
+        let anchorID = reordered[..<newIndex].reversed().compactMap(sidebarItemID(for:)).first
+        Task {
+            await coordinator.moveSidebarItem(itemID: movedID, after: anchorID)
         }
     }
 

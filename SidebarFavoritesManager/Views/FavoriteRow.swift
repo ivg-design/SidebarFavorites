@@ -19,6 +19,10 @@ struct FavoriteRow: View {
             // Icon
             ZStack {
                 RoundedRectangle(cornerRadius: 8)
+                    .fill(.background)
+                    .frame(width: 40, height: 40)
+
+                RoundedRectangle(cornerRadius: 8)
                     .fill(Color.accentColor.opacity(0.1))
                     .frame(width: 40, height: 40)
 
@@ -65,31 +69,11 @@ struct FavoriteRow: View {
 
             Spacer()
 
-            // Status and actions
-            // Finder cannot drag a blank row, so a spacer is moved from here - and
-            // the arrows stay on screen, not behind a hover, so that is obvious.
-            if favorite.isSpacer, let onMove {
-                HStack(spacing: 4) {
-                    Button(action: { onMove(-1) }) {
-                        Image(systemName: "chevron.up")
-                    }
-                    .help("Move this spacer up one place in Finder's sidebar")
-
-                    Button(action: { onMove(1) }) {
-                        Image(systemName: "chevron.down")
-                    }
-                    .help("Move this spacer down one place in Finder's sidebar")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!inSidebar)
-            }
-
-            // The status and the hover actions share one slot, sized to the wider
-            // of the two and swapped by opacity, so nothing to their left - a
-            // spacer's arrows above all - shifts when the pointer enters the row.
+            // The status and the hover actions share one fixed-width slot, with
+            // the status left-aligned so every row's dot lines up vertically.
             ZStack(alignment: .trailing) {
                 statusIndicator
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .opacity(isHovering ? 0 : 1)
 
                 HStack(spacing: 8) {
@@ -119,6 +103,7 @@ struct FavoriteRow: View {
                 .allowsHitTesting(isHovering)
                 .accessibilityHidden(!isHovering)
             }
+            .frame(width: 96, alignment: .trailing)
 
             // Enable/disable toggle
             Toggle("", isOn: Binding(
@@ -130,7 +115,16 @@ struct FavoriteRow: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
-        .background(isHovering ? Color(NSColor.selectedContentBackgroundColor).opacity(0.3) : Color.clear)
+        .background {
+            ZStack {
+                if favorite.isSpacer {
+                    SpacerPinstripeBackground()
+                }
+                if isHovering {
+                    Color(NSColor.selectedContentBackgroundColor).opacity(0.3)
+                }
+            }
+        }
         .contentShape(Rectangle())
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.15)) {
@@ -185,6 +179,116 @@ struct FavoriteRow: View {
             )
         } else {
             Image(systemName: favorite.iconValue)
+        }
+    }
+}
+
+/// Subtle diagonal accent-tinted pinstripe background to visually distinguish
+/// spacer rows from folder rows while staying consistent with the app's accent color.
+private struct SpacerPinstripeBackground: View {
+    var body: some View {
+        Canvas { context, size in
+            let step: CGFloat = 12
+            let height = size.height
+            var path = Path()
+            var x = -height
+            while x < size.width + height {
+                path.move(to: CGPoint(x: x, y: height))
+                path.addLine(to: CGPoint(x: x + height, y: 0))
+                x += step
+            }
+            context.stroke(path, with: .color(.accentColor.opacity(0.09)), lineWidth: 3)
+        }
+        .clipped()
+    }
+}
+
+/// A native or user-added Finder Favorites row that is not yet managed by
+/// SidebarFavorites Manager. Shown muted in the main list so users see the
+/// full Finder order and can adopt/manage any item with one click.
+struct UnmanagedSidebarRow: View {
+    let item: SidebarItem
+    let onManage: () -> Void
+    let onReveal: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.secondary.opacity(0.1))
+                    .frame(width: 40, height: 40)
+
+                Image(systemName: "folder")
+                    .font(.system(size: 20))
+                    .foregroundColor(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.displayName)
+                    .font(.headline)
+                    .foregroundColor(.secondary)
+
+                if let location = item.location {
+                    Text(location)
+                        .font(.caption)
+                        .foregroundColor(.secondary.opacity(0.8))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Spacer()
+
+            ZStack(alignment: .trailing) {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(Color.secondary.opacity(0.5))
+                        .frame(width: 8, height: 8)
+                    Text("Finder")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .opacity(isHovering ? 0 : 1)
+
+                HStack(spacing: 8) {
+                    if item.location != nil {
+                        Button(action: onReveal) {
+                            Image(systemName: "folder")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Reveal in Finder")
+
+                        Button(action: onManage) {
+                            Image(systemName: "plus.circle")
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundColor(.accentColor)
+                        .help("Assign a custom icon in SidebarFavorites")
+                    }
+                }
+                .opacity(isHovering ? 1 : 0)
+                .allowsHitTesting(isHovering)
+                .accessibilityHidden(!isHovering)
+            }
+            .frame(width: 96, alignment: .trailing)
+
+            // Reserve exact switch width so status columns align with managed rows.
+            Toggle("", isOn: .constant(false))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .hidden()
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+        .background(isHovering ? Color(NSColor.selectedContentBackgroundColor).opacity(0.3) : Color.clear)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.15)) {
+                isHovering = hovering
+            }
         }
     }
 }

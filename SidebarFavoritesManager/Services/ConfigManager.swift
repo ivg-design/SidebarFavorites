@@ -221,6 +221,15 @@ final class ConfigManager: ObservableObject {
         }
     }
 
+    /// Record the last-seen Finder Favorites sidebar order
+    func setSidebarOrder(_ order: [Config.SidebarOrderSlot]) throws {
+        try onMain {
+            guard config.sidebarOrder != order else { return }
+            config.sidebarOrder = order
+            try save()
+        }
+    }
+
     /// Record the schema version after a migration
     func setConfigVersion(_ version: Int) throws {
         try onMain {
