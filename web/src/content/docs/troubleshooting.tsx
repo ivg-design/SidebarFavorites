@@ -65,7 +65,7 @@ export function Body() {
 
       <H2 id="spacer-drag">A spacer cannot be dragged in Finder</H2>
       <p><strong>Cause.</strong> A spacer is a blank row with nothing to grab, so Finder cannot drag it.</p>
-      <p>Click the up or down arrow on the spacer&rsquo;s row in the manager window. Each click moves it one place in Finder&rsquo;s sidebar. See <DocLink to="spacers" hash="place">Place a spacer</DocLink>.</p>
+      <p>Drag the spacer&rsquo;s row up or down in the manager window to place it anywhere in Finder&rsquo;s sidebar. See <DocLink to="spacers" hash="place">Place a spacer</DocLink>.</p>
 
       <H2 id="folder-refused">The folder is refused when I add it</H2>
       <p><strong>Cause.</strong> A folder can have only one favorite. The editor shows <q>&lsquo;Name&rsquo; already uses this folder.</q> and the text <q>A folder can only have one favorite - two would fight over the same sidebar row. Edit &lsquo;Name&rsquo; instead, or choose a different folder.</q> The <strong>Add</strong> button stays disabled until you do.</p>

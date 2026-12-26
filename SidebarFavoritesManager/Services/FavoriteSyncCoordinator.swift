@@ -43,6 +43,9 @@ final class FavoriteSyncCoordinator: ObservableObject {
     /// live. Drives the row's "In Sidebar" status.
     @Published private(set) var boundItems: [UUID: UInt32] = [:]
 
+    /// Live snapshot of Finder's Favorites list in exact sidebar order.
+    @Published private(set) var sidebarRows: [SidebarItem] = []
+
     /// True when Finder is drawing something the app has since changed, so it has
     /// to relaunch before the sidebar is correct.
     ///
@@ -71,11 +74,80 @@ final class FavoriteSyncCoordinator: ObservableObject {
     @Published private(set) var isShowingMigrationConsent = false
 
     /// How long requests pile up before a reconcile starts.
-    private static let coalescingWindowNanoseconds: UInt64 = 400_000_000
+    private nonisolated static let coalescingWindowNanoseconds: UInt64 = 400_000_000
 
-    private let configManager = ConfigManager.shared
+    /// How long external Finder Favorites notifications coalesce before we read
+    /// a fresh snapshot to persist any Finder-side reorders.
+    private nonisolated static let orderCaptureDebounceNanoseconds: UInt64 = 200_000_000
+
+    /// Injectable seams for testing without touching Finder, Launch Services, or
+    /// the user's real Application Support directory. Production uses `.live`.
+    struct Environment: Sendable {
+        var sidebar: any SidebarBackend
+        var buildHelper: @Sendable ([IconHelperBundle.Declaration], String?, Int, SigningIdentity, Bool) -> BuildOutcome
+        var teardownHelper: @Sendable () -> [String]
+        var syncAdvancedHelpers: @Sendable ([Favorite]) async -> [String]
+        var removeAllAdvancedHelpers: @Sendable () async -> [String]
+        var removeAdvancedHelper: @Sendable (Favorite) async -> Void
+        var favoritesWithOrphanedHelpers: @Sendable ([Favorite]) -> [UUID]
+        var targetExists: @Sendable (Favorite) -> Bool
+        var isVolumeRoot: @Sendable (String) -> Bool
+        var reportOwnIcons: @Sendable ([Favorite]) -> [String]
+        var coalescingWindowNanoseconds: UInt64
+        var orderCaptureDebounceNanoseconds: UInt64
+        var observeWorkspaceNotifications: Bool
+        var observeFavoritesChanges: @Sendable (@escaping @Sendable () -> Void) -> (@Sendable () -> Void)?
+
+        static let live = Environment(
+            sidebar: SidebarItemManager.shared,
+            buildHelper: { declarations, previousDigest, generation, signing, force in
+                HelperBuilder.build(
+                    declarations: declarations,
+                    previousDigest: previousDigest,
+                    generation: generation,
+                    signing: signing,
+                    force: force
+                )
+            },
+            teardownHelper: { IconHelperBundle.shared.teardown() },
+            syncAdvancedHelpers: { await FinderSyncAppGenerator.shared.sync(favorites: $0) },
+            removeAllAdvancedHelpers: { await FinderSyncAppGenerator.shared.removeAll() },
+            removeAdvancedHelper: { await FinderSyncAppGenerator.shared.remove(for: $0) },
+            favoritesWithOrphanedHelpers: { FinderSyncAppGenerator.shared.favoritesWithOrphanedHelpers(in: $0) },
+            targetExists: { SidebarReconciler.defaultTargetExists($0) },
+            isVolumeRoot: { SidebarReconciler.defaultIsVolumeRoot($0) },
+            reportOwnIcons: { SidebarReconciler.defaultReportOwnIcons($0) },
+            coalescingWindowNanoseconds: FavoriteSyncCoordinator.coalescingWindowNanoseconds,
+            orderCaptureDebounceNanoseconds: FavoriteSyncCoordinator.orderCaptureDebounceNanoseconds,
+            observeWorkspaceNotifications: true,
+            observeFavoritesChanges: { handler in
+                guard let observer = SidebarItemManager.shared.observeFavoritesChanges(handler) else {
+                    return nil
+                }
+                return { observer.invalidate() }
+            }
+        )
+
+        var reconcilerContext: SidebarReconciler.Context {
+            SidebarReconciler.Context(
+                sidebar: sidebar,
+                targetExists: targetExists,
+                isVolumeRoot: isVolumeRoot,
+                reportOwnIcons: reportOwnIcons
+            )
+        }
+    }
+
+    private let configManager: ConfigManager
+    private let environment: Environment
 
     private var hasBootstrapped = false
+
+    /// Set by `removeAllSidebarIcons()` so automatic wake and volume-mount paths
+    /// do not silently rebuild the helper and re-add rows the user explicitly
+    /// cleared. Cleared once the user chooses to reapply icons (Refresh, adding
+    /// or editing a favorite, re-enabling one, or a fresh app launch).
+    private(set) var autoSyncSuspended = false
 
     /// The task draining `pendingReconcile`, while one is running.
     ///
@@ -85,6 +157,9 @@ final class FavoriteSyncCoordinator: ObservableObject {
     /// pass that will service it instead of returning early.
     private var reconcileDriver: Task<Void, Never>?
     private var pendingReconcile: ReconcileReason?
+
+    /// Debounced read-only task capturing Finder-side reorders into `sidebarOrder`.
+    private var orderCaptureTask: Task<Void, Never>?
 
     /// How many "Remove All Sidebar Icons" runs currently own the pipeline.
     ///
@@ -122,7 +197,161 @@ final class FavoriteSyncCoordinator: ObservableObject {
     /// never interleave its snapshot/mutate cycle with a running reconcile.
     private var pipeline: Task<Void, Never>?
 
-    private init() {}
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var favoritesObserverInvalidate: (@Sendable () -> Void)?
+
+    init(configManager: ConfigManager = .shared, environment: Environment = .live) {
+        self.configManager = configManager
+        self.environment = environment
+
+        if environment.observeWorkspaceNotifications {
+            let center = NSWorkspace.shared.notificationCenter
+            workspaceObservers.append(
+                center.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] notification in
+                    let volumeURL = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
+                    Task { @MainActor [weak self] in
+                        await self?.handleVolumeMounted(at: volumeURL)
+                    }
+                }
+            )
+            workspaceObservers.append(
+                center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        await self?.handleSystemWake()
+                    }
+                }
+            )
+        }
+
+        favoritesObserverInvalidate = environment.observeFavoritesChanges { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleSidebarFavoritesDidChange()
+            }
+        }
+    }
+
+    deinit {
+        if !workspaceObservers.isEmpty {
+            let center = NSWorkspace.shared.notificationCenter
+            for observer in workspaceObservers {
+                center.removeObserver(observer)
+            }
+        }
+        favoritesObserverInvalidate?()
+    }
+
+    func handleVolumeMounted(at volumeURL: URL?) async {
+        guard !autoSyncSuspended, !teardownInFlight, !deferForMigrationConsent() else { return }
+
+        let enabledFavorites = configManager.config.enabledFavorites
+        guard !enabledFavorites.isEmpty else { return }
+
+        if let volumePath = volumeURL?.path {
+            guard Self.volumePath(volumePath, matchesAny: enabledFavorites) else { return }
+        }
+
+        await requestReconcile(.sync)
+    }
+
+    func handleSystemWake() async {
+        guard !autoSyncSuspended, !teardownInFlight, !deferForMigrationConsent() else { return }
+
+        let enabledFavorites = configManager.config.enabledFavorites
+        guard !enabledFavorites.isEmpty else { return }
+
+        let currentBound = boundItems
+        let epoch = teardownEpoch
+        let env = environment
+
+        // Inspect a fresh Finder snapshot and check target reachability off the
+        // main actor: Finder can prune a share while asleep leaving `boundItems`
+        // stale, and network volume probes must never block the UI thread.
+        let shouldReconcile: Bool = await enqueue {
+            let liveRows: [SidebarItem]
+            do {
+                liveRows = try env.sidebar.snapshot()
+            } catch {
+                return false
+            }
+            return SidebarReconciler.needsWakeReconcile(
+                enabledFavorites: enabledFavorites,
+                liveRows: liveRows,
+                boundItems: currentBound,
+                targetExists: env.targetExists
+            )
+        }
+
+        guard shouldReconcile,
+              epoch == teardownEpoch,
+              !autoSyncSuspended,
+              !teardownInFlight,
+              !deferForMigrationConsent() else {
+            return
+        }
+        await requestReconcile(.sync)
+    }
+
+    private func handleSidebarFavoritesDidChange() {
+        guard !autoSyncSuspended, !teardownInFlight, migrationPlan == nil else { return }
+
+        orderCaptureTask?.cancel()
+        let debounce = environment.orderCaptureDebounceNanoseconds
+        orderCaptureTask = Task { @MainActor [weak self] in
+            if debounce > 0 {
+                try? await Task.sleep(nanoseconds: debounce)
+            }
+            guard !Task.isCancelled else { return }
+            await self?.captureObservedSidebarOrder()
+        }
+    }
+
+    /// Read-only capture of Finder's current Favorites order into `config.sidebarOrder`.
+    /// Never writes back to Finder.
+    func captureObservedSidebarOrder() async {
+        guard !autoSyncSuspended, !teardownInFlight, migrationPlan == nil else { return }
+
+        let epoch = teardownEpoch
+        let env = environment
+        let liveRows: [SidebarItem]? = await enqueue {
+            try? env.sidebar.snapshot()
+        }
+
+        guard let liveRows,
+              epoch == teardownEpoch,
+              !autoSyncSuspended,
+              !teardownInFlight,
+              migrationPlan == nil else {
+            return
+        }
+
+        sidebarRows = liveRows
+
+        let updatedOrder = SidebarReconciler.observedSidebarOrder(
+            previous: configManager.config.sidebarOrder,
+            liveRows: liveRows,
+            favorites: configManager.config.favorites,
+            boundItems: boundItems
+        )
+        do {
+            try configManager.setSidebarOrder(updatedOrder)
+        } catch {
+            NSLog("FavoriteSyncCoordinator: couldn't save observed sidebar order: \(error.localizedDescription)")
+        }
+    }
+
+    /// Awaits any debounced Finder-observer capture currently scheduled.
+    func flushPendingOrderCapture() async {
+        await orderCaptureTask?.value
+    }
+
+    static func volumePath(_ volumePath: String, matchesAny favorites: [Favorite]) -> Bool {
+        let standardizedVolume = (volumePath as NSString).standardizingPath
+        let prefix = standardizedVolume.hasSuffix("/") ? standardizedVolume : standardizedVolume + "/"
+        return favorites.contains { favorite in
+            let path = (favorite.expandedFolderPath as NSString).standardizingPath
+            return path == standardizedVolume || path.hasPrefix(prefix)
+        }
+    }
 
     // MARK: - Entry points
 
@@ -167,6 +396,7 @@ final class FavoriteSyncCoordinator: ObservableObject {
     }
 
     private func finishBootstrap(reason: ReconcileReason) async {
+        autoSyncSuspended = false
         // Restore Both icons before either reconcile can discard a recovered helper.
         await restoreModesLostToAnOlderBuild()
         await requestReconcile(reason)
@@ -226,6 +456,7 @@ final class FavoriteSyncCoordinator: ObservableObject {
     /// "Refresh". `force` rebuilds and re-registers the helper even when nothing
     /// changed, and re-probes every OSType code for third-party claimants.
     func syncAll(force: Bool = false) async {
+        autoSyncSuspended = false
         if force {
             // Drop stale suppressions - one leaked by a `release` that bailed at the
             // migration gate, say - but never one whose delete is still running:
@@ -238,6 +469,7 @@ final class FavoriteSyncCoordinator: ObservableObject {
     }
 
     func favoriteAdded(_ favorite: Favorite) async {
+        autoSyncSuspended = false
         releasedFavorites.remove(favorite.id)
         await requestReconcile(.sync)
         await syncAdvancedHelpers()
@@ -245,6 +477,7 @@ final class FavoriteSyncCoordinator: ObservableObject {
 
     /// `previous` is the favorite as it was before the edit was saved.
     func favoriteUpdated(_ favorite: Favorite, previous: Favorite) async {
+        autoSyncSuspended = false
         releasedFavorites.remove(favorite.id)
 
         // A folder change orphans the row bound to the old location: reconcile
@@ -279,26 +512,93 @@ final class FavoriteSyncCoordinator: ObservableObject {
 
         // The reconcile that follows drops the declaration from the helper plist;
         // re-registering deletes the Launch Services record for that code.
-        await requestReconcile(.sync)
+        if !autoSyncSuspended {
+            await requestReconcile(.sync)
+        }
 
         // The favorite is about to leave the config, so its helper is removed
         // directly rather than left for the sweep to find unclaimed.
         if favorite.mode == .advanced {
-            await FinderSyncAppGenerator.shared.remove(for: favorite)
+            await environment.removeAdvancedHelper(favorite)
         }
     }
 
     /// Move a favorite's sidebar row one place up (-1) or down (+1). Serialized
     /// with reconcile passes, which snapshot and then write.
     func moveInSidebar(_ favorite: Favorite, by offset: Int) async {
-        guard let itemID = boundItems[favorite.id] ?? favorite.sidebarItemID else { return }
-        if let failure = await enqueue({ SidebarReconciler.move(itemID: itemID, by: offset) }) {
+        guard !favorite.locationsOnly else { return }
+        guard let itemID = boundItems[favorite.id] ?? favorite.sidebarItemID,
+              itemID != SidebarReconciler.locationsRowSentinel else { return }
+        await moveSidebarItem(itemID: itemID, by: offset)
+    }
+
+    /// Move any Finder sidebar row (managed or unmanaged) one place up (-1) or
+    /// down (+1) and immediately refresh the live snapshot and saved order.
+    func moveSidebarItem(itemID: UInt32, by offset: Int) async {
+        guard itemID != SidebarReconciler.locationsRowSentinel else { return }
+        let sidebar = environment.sidebar
+        let result: (failure: String?, liveRows: [SidebarItem]?) = await enqueue {
+            if let failure = SidebarReconciler.move(itemID: itemID, by: offset, sidebar: sidebar) {
+                return (failure, nil)
+            }
+            return (nil, try? sidebar.snapshot())
+        }
+        applyMoveResult(result)
+    }
+
+    /// Move any Finder sidebar row directly after `anchorID` (or first when nil)
+    /// and immediately refresh the live snapshot and saved order.
+    func moveSidebarItem(itemID: UInt32, after anchorID: UInt32?) async {
+        guard itemID != SidebarReconciler.locationsRowSentinel,
+              anchorID != SidebarReconciler.locationsRowSentinel else { return }
+        let sidebar = environment.sidebar
+        let result: (failure: String?, liveRows: [SidebarItem]?) = await enqueue {
+            do {
+                let rows = try sidebar.snapshot()
+                guard let row = rows.first(where: { $0.itemID == itemID }),
+                      let location = row.location else {
+                    return ("That row is no longer in Finder's sidebar.", nil)
+                }
+                if let anchorID, !rows.contains(where: { $0.itemID == anchorID }) {
+                    return ("The row this one belongs after is no longer in Finder's sidebar.", nil)
+                }
+                try sidebar.place(
+                    url: URL(fileURLWithPath: location),
+                    displayName: row.displayName,
+                    after: anchorID
+                )
+                return (nil, try? sidebar.snapshot())
+            } catch {
+                return ("Couldn't move the row: \(error.localizedDescription)", nil)
+            }
+        }
+        applyMoveResult(result)
+    }
+
+    private func applyMoveResult(_ result: (failure: String?, liveRows: [SidebarItem]?)) {
+        if let failure = result.failure {
             report(error: failure)
+            return
+        }
+        if let liveRows = result.liveRows {
+            sidebarRows = liveRows
+            let updatedOrder = SidebarReconciler.observedSidebarOrder(
+                previous: configManager.config.sidebarOrder,
+                liveRows: liveRows,
+                favorites: configManager.config.favorites,
+                boundItems: boundItems
+            )
+            try? configManager.setSidebarOrder(updatedOrder)
         }
     }
 
     func favoriteToggled(_ favorite: Favorite) async {
         releasedFavorites.remove(favorite.id)
+        if favorite.enabled {
+            autoSyncSuspended = false
+        } else if autoSyncSuspended {
+            return
+        }
         await requestReconcile(.sync)
         await syncAdvancedHelpers()
     }
@@ -307,7 +607,7 @@ final class FavoriteSyncCoordinator: ObservableObject {
     /// act on the missing value. See `favoritesWithOrphanedHelpers`.
     private func restoreModesLostToAnOlderBuild() async {
         let favorites = configManager.config.favorites
-        let lost = FinderSyncAppGenerator.shared.favoritesWithOrphanedHelpers(in: favorites)
+        let lost = environment.favoritesWithOrphanedHelpers(favorites)
         guard !lost.isEmpty else { return }
 
         var repaired = favorites
@@ -325,8 +625,7 @@ final class FavoriteSyncCoordinator: ObservableObject {
     /// Bring the per-favorite Finder Sync helpers in line with the config, and
     /// surface anything the generator wants the user to know.
     private func syncAdvancedHelpers() async {
-        let generatorWarnings = await FinderSyncAppGenerator.shared.sync(
-            favorites: configManager.config.favorites)
+        let generatorWarnings = await environment.syncAdvancedHelpers(configManager.config.favorites)
         if !generatorWarnings.isEmpty {
             warnings.append(contentsOf: generatorWarnings)
         }
@@ -353,21 +652,26 @@ final class FavoriteSyncCoordinator: ObservableObject {
         // pointing at Launch Services records that no longer exist.
         activeTeardowns += 1
         teardownEpoch += 1
+        autoSyncSuspended = true
+        orderCaptureTask?.cancel()
+        orderCaptureTask = nil
         // A queued pass must not start after the teardown either.
         pendingReconcile = nil
         defer { activeTeardowns -= 1 }
 
         let favorites = configManager.config.favorites
+        let context = environment.reconcilerContext
+        let teardownHelper = environment.teardownHelper
 
         phase = .reconciling
         // Release and teardown as ONE unit of pipeline work: nothing can be
         // enqueued between them.
         let (outcome, teardownWarnings) = await enqueue { () -> (RowOutcome, [String]) in
-            let released = SidebarReconciler.release(favorites: favorites)
+            let released = SidebarReconciler.release(favorites: favorites, context: context)
             // The helper is unregistered and deleted. `helperDigest` is deliberately
             // left alone: the digest short-circuit also requires the bundle to exist
             // on disk, so the next reconcile rebuilds it from scratch anyway.
-            return (released, IconHelperBundle.shared.teardown())
+            return (released, teardownHelper())
         }
 
         var collected = outcome.warnings
@@ -377,12 +681,13 @@ final class FavoriteSyncCoordinator: ObservableObject {
         }
         collected += applyBindings(outcome.bindings)
         boundItems = [:]
+        sidebarRows = outcome.sidebarRows ?? []
         collected += teardownWarnings
 
         // Advanced helpers go with the icons, and the favorites are demoted to
         // regular INSIDE the teardown claim - otherwise the next reconcile
         // would regenerate every helper this just deleted.
-        collected += await FinderSyncAppGenerator.shared.removeAll()
+        collected += await environment.removeAllAdvancedHelpers()
         var demoted = configManager.config.favorites
         var demotedAny = false
         for index in demoted.indices where demoted[index].mode == .advanced {
@@ -490,8 +795,11 @@ final class FavoriteSyncCoordinator: ObservableObject {
             return
         }
 
+        let coalescingWindow = environment.coalescingWindowNanoseconds
         let driver = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: Self.coalescingWindowNanoseconds)
+            if coalescingWindow > 0 {
+                try? await Task.sleep(nanoseconds: coalescingWindow)
+            }
 
             while let reason = self.pendingReconcile, !self.teardownInFlight {
                 self.pendingReconcile = nil
@@ -556,14 +864,15 @@ final class FavoriteSyncCoordinator: ObservableObject {
         let previousDigest = configManager.config.helperDigest
         let generation = configManager.config.helperGeneration + 1
         let signing = configManager.config.settings.signingIdentity
+        let buildHelper = environment.buildHelper
 
         let build = await enqueue {
-            HelperBuilder.build(
-                declarations: declarations,
-                previousDigest: previousDigest,
-                generation: generation,
-                signing: signing,
-                force: force
+            buildHelper(
+                declarations,
+                previousDigest,
+                generation,
+                signing,
+                force
             )
         }
 
@@ -639,11 +948,17 @@ final class FavoriteSyncCoordinator: ObservableObject {
             return current
         }
 
+        let savedOrder = configManager.config.sidebarOrder
+        let context = environment.reconcilerContext
+        let configManager = self.configManager
+
         phase = .reconciling
         let rows = await enqueue {
             SidebarReconciler.reconcile(
                 favorites: reconciled,
-                reason: reason
+                savedOrder: savedOrder,
+                reason: reason,
+                context: context
             ) { update in
                 // Checkpoint: a binding for a row we have just inserted reaches
                 // config.json before the next favorite is touched, so an interrupted
@@ -651,7 +966,7 @@ final class FavoriteSyncCoordinator: ObservableObject {
                 // `ConfigManager` hops to the main thread itself; this pass runs on
                 // the pipeline's detached task, with the main actor suspended at the
                 // `await` above.
-                try? ConfigManager.shared.bindSidebarItem(
+                try? configManager.bindSidebarItem(
                     id: update.id,
                     itemID: update.itemID,
                     provenance: update.provenance
@@ -665,6 +980,16 @@ final class FavoriteSyncCoordinator: ObservableObject {
         }
         collected += applyBindings(rows.bindings)
         boundItems = rows.boundItems
+        if let liveRows = rows.sidebarRows {
+            sidebarRows = liveRows
+        }
+        if let updatedOrder = rows.sidebarOrder {
+            do {
+                try configManager.setSidebarOrder(updatedOrder)
+            } catch {
+                collected.append("Couldn't save the sidebar order: \(error.localizedDescription)")
+            }
+        }
 
         // 4. Never restart Finder as a side effect of a reconcile - a reconcile can
         //    be triggered by launching the window or saving an unrelated edit, and
@@ -690,8 +1015,9 @@ final class FavoriteSyncCoordinator: ObservableObject {
         guard !favorites.isEmpty else { return }
         guard !deferForMigrationConsent() else { return }
 
+        let context = environment.reconcilerContext
         phase = .reconciling
-        let outcome = await enqueue { SidebarReconciler.release(favorites: favorites) }
+        let outcome = await enqueue { SidebarReconciler.release(favorites: favorites, context: context) }
 
         var collected = outcome.warnings
         if let error = outcome.error {
@@ -703,6 +1029,7 @@ final class FavoriteSyncCoordinator: ObservableObject {
         for binding in outcome.bindings {
             boundItems.removeValue(forKey: binding.id)
         }
+        sidebarRows = outcome.sidebarRows ?? []
         if outcome.needsFinderRestart {
             needsFinderRestart = true
         }
@@ -812,7 +1139,7 @@ final class FavoriteSyncCoordinator: ObservableObject {
 // to config.json is the coordinator's job, back on the main actor.
 
 /// What one helper rebuild produced.
-private struct BuildOutcome: Sendable {
+struct BuildOutcome: Sendable {
     var digest: String?
     var generation: Int?
     /// True when the rebuilt bundle declares something other than what Finder has
@@ -834,6 +1161,8 @@ private struct RowOutcome: Sendable {
     var bindings: [BindingUpdate] = []
     var warnings: [String] = []
     var boundItems: [UUID: UInt32] = [:]
+    var sidebarRows: [SidebarItem]?
+    var sidebarOrder: [Config.SidebarOrderSlot]?
     var needsFinderRestart = false
     /// Non-nil when the list itself could not be read.
     var error: String?
@@ -884,7 +1213,21 @@ private enum HelperBuilder {
 
 /// The row half of the reconcile: matching favorites to rows, and the four
 /// transitions that follow from `enabled` plus the recorded provenance.
-private enum SidebarReconciler {
+enum SidebarReconciler {
+    struct Context: Sendable {
+        var sidebar: any SidebarBackend
+        var targetExists: @Sendable (Favorite) -> Bool
+        var isVolumeRoot: @Sendable (String) -> Bool
+        var reportOwnIcons: @Sendable ([Favorite]) -> [String]
+
+        static let live = Context(
+            sidebar: SidebarItemManager.shared,
+            targetExists: { SidebarReconciler.defaultTargetExists($0) },
+            isVolumeRoot: { SidebarReconciler.defaultIsVolumeRoot($0) },
+            reportOwnIcons: { SidebarReconciler.defaultReportOwnIcons($0) }
+        )
+    }
+
     // MARK: Passes
 
     /// Bring every row in line with the favorites, from one live snapshot.
@@ -892,19 +1235,32 @@ private enum SidebarReconciler {
     /// `checkpoint` is called with each binding the moment it is decided, so the
     /// caller can persist it before the pass moves on; the same bindings are also
     /// returned in `outcome` for the caller's own idempotent write at the end.
-    static func reconcile(
+    fileprivate static func reconcile(
         favorites: [Favorite],
+        savedOrder: [Config.SidebarOrderSlot] = [],
         reason: ReconcileReason = .sync,
+        context: Context = .live,
         checkpoint: @Sendable (BindingUpdate) -> Void = { _ in }
     ) -> RowOutcome {
         var outcome = RowOutcome()
 
-        guard var rows = snapshot(into: &outcome) else { return outcome }
+        guard var rows = snapshot(from: context.sidebar, into: &outcome) else { return outcome }
 
         // The order the user arranged. Finder owns it; this pass must never change
-        // it, only append rows it genuinely inserts (#24). Checked at the end.
+        // it, only append rows it genuinely inserts (#24) or restore a pruned row
+        // back to its remembered slot. Checked at the end.
         let orderAtStart = rows.map(\.itemID)
-        defer { logOrderChanges(since: orderAtStart) }
+        defer { logOrderChanges(since: orderAtStart, sidebar: context.sidebar) }
+
+        // Pre-seed known favorite -> itemID bindings from the initial snapshot so
+        // restoring a missing favorite can anchor on a surviving favorite even if
+        // that neighbor appears later in config.json order.
+        var knownBindings: [UUID: UInt32] = [:]
+        for favorite in favorites where favorite.enabled && !favorite.locationsOnly {
+            if let itemID = match(favorite, in: rows, targetExists: context.targetExists).row?.itemID {
+                knownBindings[favorite.id] = itemID
+            }
+        }
 
         // Finder's Favorites list de-duplicates by URL, so two favorites pointing at
         // the same folder resolve to ONE row - while `assignMissingOSTypes`
@@ -916,16 +1272,16 @@ private enum SidebarReconciler {
         // pass, and this also heals a config that already contains such a pair.
         var claimedRows: Set<UInt32> = []
 
-        reportOwnIcons(favorites, outcome: &outcome)
+        outcome.warnings.append(contentsOf: context.reportOwnIcons(favorites))
 
         for favorite in favorites {
-            let match = match(favorite, in: rows)
+            let match = match(favorite, in: rows, targetExists: context.targetExists)
             if let warning = match.warning {
                 outcome.warnings.append(warning)
             }
 
             if favorite.locationsOnly {
-                applyLocationsOnly(favorite, match: match, rows: &rows, outcome: &outcome)
+                applyLocationsOnly(favorite, match: match, rows: &rows, outcome: &outcome, context: context)
                 continue
             }
 
@@ -942,16 +1298,40 @@ private enum SidebarReconciler {
                     continue
                 }
 
-                apply(favorite: favorite, osType: osType, match: match, reason: reason, rows: &rows, outcome: &outcome, checkpoint: checkpoint)
+                apply(
+                    favorite: favorite,
+                    osType: osType,
+                    match: match,
+                    savedOrder: savedOrder,
+                    knownBindings: knownBindings,
+                    reason: reason,
+                    context: context,
+                    rows: &rows,
+                    outcome: &outcome,
+                    checkpoint: checkpoint
+                )
 
                 // Covers the insert path too, where `apply` lands on a row that was
                 // not in `match`. Every branch that touches a row records it here.
                 if let bound = outcome.boundItems[favorite.id] {
                     claimedRows.insert(bound)
+                    knownBindings[favorite.id] = bound
                 }
             } else if !favorite.enabled {
-                withdraw(favorite: favorite, row: match.row, rows: &rows, outcome: &outcome)
+                withdraw(favorite: favorite, row: match.row, rows: &rows, outcome: &outcome, context: context)
+                knownBindings.removeValue(forKey: favorite.id)
             }
+        }
+
+        if let liveRows = try? context.sidebar.snapshot() {
+            outcome.sidebarRows = liveRows
+            let activeFavorites = Set(favorites.filter { $0.enabled && !$0.locationsOnly }.map(\.id))
+            outcome.sidebarOrder = mergedSidebarOrder(
+                previous: savedOrder,
+                liveRows: liveRows,
+                boundItems: outcome.boundItems,
+                activeFavorites: activeFavorites
+            )
         }
 
         return outcome
@@ -960,8 +1340,8 @@ private enum SidebarReconciler {
     /// Log - never act on - any change in the relative order of rows that were
     /// there when a pass began. Nothing in a pass should move one; this is the
     /// tripwire that says so in Console if something ever does.
-    private static func logOrderChanges(since orderAtStart: [UInt32]) {
-        guard let now = try? SidebarItemManager.shared.snapshot().map(\.itemID) else { return }
+    private static func logOrderChanges(since orderAtStart: [UInt32], sidebar: any SidebarBackend) {
+        guard let now = try? sidebar.snapshot().map(\.itemID) else { return }
         let survivors = Set(orderAtStart).intersection(now)
         let before = orderAtStart.filter(survivors.contains)
         let after = now.filter(survivors.contains)
@@ -976,10 +1356,10 @@ private enum SidebarReconciler {
     /// so it cannot be positioned by hand. `place` re-inserts the row after a new
     /// predecessor, which keeps its ID and icon (measured on macOS 26.6). Returns a
     /// user-facing failure, or nil - including when the row is already at the edge.
-    static func move(itemID: UInt32, by offset: Int) -> String? {
+    static func move(itemID: UInt32, by offset: Int, sidebar: any SidebarBackend = SidebarItemManager.shared) -> String? {
         precondition(offset == -1 || offset == 1)
         do {
-            let rows = try SidebarItemManager.shared.snapshot()
+            let rows = try sidebar.snapshot()
             guard let index = rows.firstIndex(where: { $0.itemID == itemID }),
                   let location = rows[index].location else {
                 return "That row is no longer in Finder's sidebar."
@@ -991,7 +1371,7 @@ private enum SidebarReconciler {
             let anchor: UInt32? = offset < 0
                 ? (target > 0 ? rows[target - 1].itemID : nil)
                 : rows[target].itemID
-            try SidebarItemManager.shared.place(
+            try sidebar.place(
                 url: URL(fileURLWithPath: location),
                 displayName: rows[index].displayName,
                 after: anchor
@@ -1003,15 +1383,15 @@ private enum SidebarReconciler {
     }
 
     /// Give up the rows these favorites own, whatever their enabled state.
-    static func release(favorites: [Favorite]) -> RowOutcome {
+    fileprivate static func release(favorites: [Favorite], context: Context = .live) -> RowOutcome {
         var outcome = RowOutcome()
 
-        guard var rows = snapshot(into: &outcome) else { return outcome }
+        guard var rows = snapshot(from: context.sidebar, into: &outcome) else { return outcome }
 
         for favorite in favorites {
             // The match warning is noise here: the row is being given up either way.
-            let match = match(favorite, in: rows)
-            withdraw(favorite: favorite, row: match.row, rows: &rows, outcome: &outcome)
+            let match = match(favorite, in: rows, targetExists: context.targetExists)
+            withdraw(favorite: favorite, row: match.row, rows: &rows, outcome: &outcome, context: context)
 
             // A Locations-only favorite has no row to withdraw, so its override
             // has to be cleared from Finder's row explicitly.
@@ -1019,16 +1399,88 @@ private enum SidebarReconciler {
                 mirrorToLocations(osType: nil,
                                   path: favorite.expandedFolderPath,
                                   favoriteName: favorite.listTitle,
-                                  outcome: &outcome)
+                                  outcome: &outcome,
+                                  context: context)
             }
         }
+
+        // Refresh the post-teardown snapshot so callers clear removed rows;
+        // a failed read leaves `sidebarRows` nil so callers invalidate stale rows.
+        outcome.sidebarRows = try? context.sidebar.snapshot()
 
         return outcome
     }
 
-    private static func snapshot(into outcome: inout RowOutcome) -> [SidebarItem]? {
+    /// Returns true when at least one enabled favorite needs recovery on wake:
+    /// - A regular favorite missing from a fresh Finder Favorites snapshot whose
+    ///   target path is currently reachable.
+    /// - A Locations-only favorite not currently bound whose target volume is
+    ///   currently reachable.
+    ///
+    /// Runs off the main actor so `targetExists` never stalls the UI on slow or
+    /// unreachable network shares.
+    static func needsWakeReconcile(
+        enabledFavorites: [Favorite],
+        liveRows: [SidebarItem],
+        boundItems: [UUID: UInt32],
+        targetExists: @Sendable (Favorite) -> Bool
+    ) -> Bool {
+        for favorite in enabledFavorites {
+            if favorite.locationsOnly {
+                if boundItems[favorite.id] == nil && targetExists(favorite) {
+                    return true
+                }
+                continue
+            }
+
+            let matched = match(favorite, in: liveRows, targetExists: targetExists)
+            guard matched.row == nil, !matched.bindingWentStale else {
+                continue
+            }
+            if targetExists(favorite) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Derive the updated saved order from a read-only Finder Favorites snapshot
+    /// without mutating Finder.
+    static func observedSidebarOrder(
+        previous: [Config.SidebarOrderSlot],
+        liveRows: [SidebarItem],
+        favorites: [Favorite],
+        boundItems: [UUID: UInt32]
+    ) -> [Config.SidebarOrderSlot] {
+        var activeFavorites = Set<UUID>()
+        var liveBindings: [UUID: UInt32] = [:]
+        var claimedRows = Set<UInt32>()
+
+        for favorite in favorites where favorite.enabled && !favorite.locationsOnly {
+            activeFavorites.insert(favorite.id)
+
+            var lookupFavorite = favorite
+            if let liveBoundID = boundItems[favorite.id], liveBoundID != locationsRowSentinel {
+                lookupFavorite.sidebarItemID = liveBoundID
+            }
+
+            if let row = match(lookupFavorite, in: liveRows, targetExists: { _ in true }).row,
+               claimedRows.insert(row.itemID).inserted {
+                liveBindings[favorite.id] = row.itemID
+            }
+        }
+
+        return mergedSidebarOrder(
+            previous: previous,
+            liveRows: liveRows,
+            boundItems: liveBindings,
+            activeFavorites: activeFavorites
+        )
+    }
+
+    private static func snapshot(from sidebar: any SidebarBackend, into outcome: inout RowOutcome) -> [SidebarItem]? {
         do {
-            return try SidebarItemManager.shared.snapshot()
+            return try sidebar.snapshot()
         } catch {
             outcome.error = "Couldn't read Finder's sidebar: \(error.localizedDescription)"
             return nil
@@ -1041,12 +1493,15 @@ private enum SidebarReconciler {
         favorite: Favorite,
         osType: String,
         match: RowMatch,
+        savedOrder: [Config.SidebarOrderSlot],
+        knownBindings: [UUID: UInt32],
         reason: ReconcileReason = .sync,
+        context: Context,
         rows: inout [SidebarItem],
         outcome: inout RowOutcome,
         checkpoint: @Sendable (BindingUpdate) -> Void = { _ in }
     ) {
-        let manager = SidebarItemManager.shared
+        let manager = context.sidebar
 
         guard let row = match.row else {
             guard !match.bindingWentStale else {
@@ -1057,7 +1512,7 @@ private enum SidebarReconciler {
                 return
             }
 
-            guard targetExists(favorite) else {
+            guard context.targetExists(favorite) else {
                 outcome.warnings.append("\(favorite.listTitle): folder no longer exists at \(favorite.folderPath)")
                 if favorite.sidebarItemID != nil || favorite.sidebarProvenance != .unbound {
                     outcome.bindings.append(BindingUpdate(favorite, itemID: nil, provenance: .unbound))
@@ -1096,7 +1551,17 @@ private enum SidebarReconciler {
                 if result.preexisting == nil,
                    let index = rows.firstIndex(where: { $0.itemID == inserted.itemID }) {
                     restorePosition(of: inserted, url: favorite.folderURL, originalIndex: index,
-                                    rows: rows, favoriteName: favorite.listTitle, outcome: &outcome)
+                                    rows: rows, favoriteName: favorite.listTitle, outcome: &outcome, sidebar: manager)
+                } else if result.preexisting == nil,
+                          let anchor = rememberedAnchor(for: favorite.id, in: savedOrder, rows: rows, knownBindings: knownBindings) {
+                    // A previously-seen favorite (e.g. a network share that was pruned
+                    // while unmounted) gets placed back in its remembered slot instead
+                    // of staying at the bottom.
+                    do {
+                        try manager.place(url: favorite.folderURL, displayName: inserted.displayName, after: anchor)
+                    } catch {
+                        outcome.warnings.append("Restored '\(favorite.listTitle)' to the sidebar, but couldn't put it back in its previous position: \(error.localizedDescription)")
+                    }
                 }
                 store(inserted, in: &rows)
 
@@ -1122,6 +1587,7 @@ private enum SidebarReconciler {
                     row: inserted,
                     restoringDisplayName: preexisting.displayName,
                     reason: reason,
+                    context: context,
                     rows: &rows,
                     outcome: &outcome
                 )
@@ -1158,7 +1624,7 @@ private enum SidebarReconciler {
             // The folder is already in the user's sidebar - adopt that row. Only the
             // icon override is set; the name the user gave it is never touched, and a
             // later delete restores the icon rather than removing the row.
-            adoptExisting(favorite: favorite, osType: osType, row: row, reason: reason, rows: &rows, outcome: &outcome)
+            adoptExisting(favorite: favorite, osType: osType, row: row, reason: reason, context: context, rows: &rows, outcome: &outcome)
             return
         }
 
@@ -1176,7 +1642,7 @@ private enum SidebarReconciler {
                 outcome.warnings.append("Couldn't update the icon for '\(favorite.listTitle)': \(error.localizedDescription)")
             }
         } else if reason != .sync, row.displayName == favorite.name {
-            current = repaint(row: row, osType: osType, reason: reason, rows: &rows)
+            current = repaint(row: row, osType: osType, reason: reason, context: context, rows: &rows)
         }
 
         if row.displayName != favorite.name {
@@ -1218,7 +1684,7 @@ private enum SidebarReconciler {
             }
         }
 
-        mirrorToLocations(osType: osType, path: current.path, favoriteName: favorite.listTitle, outcome: &outcome)
+        mirrorToLocations(osType: osType, path: current.path, favoriteName: favorite.listTitle, outcome: &outcome, context: context)
 
         outcome.bindings.append(BindingUpdate(favorite, itemID: current.itemID, provenance: .managed))
         outcome.boundItems[favorite.id] = current.itemID
@@ -1234,26 +1700,27 @@ private enum SidebarReconciler {
         _ favorite: Favorite,
         match: RowMatch,
         rows: inout [SidebarItem],
-        outcome: inout RowOutcome
+        outcome: inout RowOutcome,
+        context: Context
     ) {
         // Switching an existing favorite into this mode gives up the Favorites row
         // it used to own, so the drive stops appearing twice.
         if match.row != nil || favorite.sidebarItemID != nil {
-            withdraw(favorite: favorite, row: match.row, rows: &rows, outcome: &outcome)
+            withdraw(favorite: favorite, row: match.row, rows: &rows, outcome: &outcome, context: context)
         }
 
         let path = favorite.expandedFolderPath
-        guard isVolumeRoot(path) else {
+        guard context.isVolumeRoot(path) else {
             outcome.warnings.append("'\(favorite.listTitle)' is set to appear in Locations only, but Finder only lists mounted disks and servers there. Turn that option off to give it a row under Favorites.")
             return
         }
 
         guard favorite.enabled, let osType = favorite.osType else {
-            mirrorToLocations(osType: nil, path: path, favoriteName: favorite.listTitle, outcome: &outcome)
+            mirrorToLocations(osType: nil, path: path, favoriteName: favorite.listTitle, outcome: &outcome, context: context)
             return
         }
 
-        let patched = mirrorToLocations(osType: osType, path: path, favoriteName: favorite.listTitle, outcome: &outcome)
+        let patched = mirrorToLocations(osType: osType, path: path, favoriteName: favorite.listTitle, outcome: &outcome, context: context)
 
         guard patched else {
             // Nothing was written, and with no Favorites row either this favorite
@@ -1279,24 +1746,26 @@ private enum SidebarReconciler {
     /// before this release - or a folder given an icon afterwards - never passes
     /// through it, and the symptom (an icon that keeps reverting) gives the user
     /// nothing to search for. Surfaced on every pass so it reaches the banner.
-    private static func reportOwnIcons(_ favorites: [Favorite], outcome: inout RowOutcome) {
+    static func defaultReportOwnIcons(_ favorites: [Favorite]) -> [String] {
+        var warnings: [String] = []
         // Advanced ("both icons") favorites carry a target icon BY DESIGN - the
         // Finder Sync helper is what keeps the sidebar glyph alive - so the
         // remove-its-icon advice would destroy exactly what the mode preserves.
         for favorite in favorites where favorite.enabled && favorite.mode != .advanced {
             guard let detection = IconAuthority.detect(atPath: favorite.expandedFolderPath) else { continue }
             let subject = detection.isVolume ? "disk" : "folder"
-            outcome.warnings.append(
+            warnings.append(
                 "'\(favorite.listTitle)' keeps losing its sidebar icon because the \(subject) has a custom icon of its own. Open the favorite and choose Remove Its Icon to fix it permanently."
             )
         }
+        return warnings
     }
 
     /// True when this path is the root of a mounted volume.
     ///
     /// Cheap and answered from the file system rather than the path's shape:
     /// `/Volumes/…` is a convention, not a rule, and the boot volume is `/`.
-    private static func isVolumeRoot(_ path: String) -> Bool {
+    static func defaultIsVolumeRoot(_ path: String) -> Bool {
         (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isVolumeKey]).isVolume) == true
     }
 
@@ -1311,12 +1780,13 @@ private enum SidebarReconciler {
         osType: String?,
         path: String?,
         favoriteName: String,
-        outcome: inout RowOutcome
+        outcome: inout RowOutcome,
+        context: Context
     ) -> Bool {
-        guard let path, isVolumeRoot(path) else { return false }
+        guard let path, context.isVolumeRoot(path) else { return false }
 
         do {
-            return try SidebarItemManager.shared.setVolumeOSType(osType, path: path)
+            return try context.sidebar.setVolumeOSType(osType, path: path)
         } catch {
             outcome.warnings.append("Couldn't update the Locations icon for '\(favoriteName)': \(error.localizedDescription)")
             return false
@@ -1334,14 +1804,97 @@ private enum SidebarReconciler {
         originalIndex: Int,
         rows: [SidebarItem],
         favoriteName: String,
-        outcome: inout RowOutcome
+        outcome: inout RowOutcome,
+        sidebar: any SidebarBackend
     ) {
         let anchorID = originalIndex > 0 ? rows[originalIndex - 1].itemID : nil
         do {
-            try SidebarItemManager.shared.place(url: url, displayName: row.displayName, after: anchorID)
+            try sidebar.place(url: url, displayName: row.displayName, after: anchorID)
         } catch {
             outcome.warnings.append("The sidebar row for '\(favoriteName)' moved to the bottom of the sidebar and couldn't be put back: \(error.localizedDescription). Drag it back into place in Finder.")
         }
+    }
+
+    /// Find the `afterItemID` anchor to restore a previously-seen favorite back
+    /// to its remembered position in `savedOrder`.
+    ///
+    /// Returns `nil` when `favoriteID` has no entry in `savedOrder` (e.g. a brand
+    /// new favorite, which should stay appended at the bottom). Returns
+    /// `.some(nil)` when it was remembered and every preceding item is gone (place
+    /// first), or `.some(itemID)` for the nearest surviving predecessor.
+    private static func rememberedAnchor(
+        for favoriteID: UUID,
+        in savedOrder: [Config.SidebarOrderSlot],
+        rows: [SidebarItem],
+        knownBindings: [UUID: UInt32]
+    ) -> UInt32?? {
+        guard let targetIndex = savedOrder.firstIndex(of: .favorite(favoriteID)) else {
+            return nil
+        }
+        let liveIDs = Set(rows.map(\.itemID))
+        for slot in savedOrder[..<targetIndex].reversed() {
+            switch slot {
+            case .favorite(let prevFavoriteID):
+                if let itemID = knownBindings[prevFavoriteID], liveIDs.contains(itemID) {
+                    return .some(itemID)
+                }
+            case .unmanaged(let prevItemID):
+                if liveIDs.contains(prevItemID) {
+                    return .some(prevItemID)
+                }
+            }
+        }
+        return .some(nil)
+    }
+
+    /// Merge the live Finder sidebar order with `previous` so temporarily missing
+    /// favorites (e.g. unmounted network shares) keep their relative slot while
+    /// any user drag-reordering of present rows is adopted immediately.
+    static func mergedSidebarOrder(
+        previous: [Config.SidebarOrderSlot],
+        liveRows: [SidebarItem],
+        boundItems: [UUID: UInt32],
+        activeFavorites: Set<UUID>
+    ) -> [Config.SidebarOrderSlot] {
+        var favoriteByItemID: [UInt32: UUID] = [:]
+        for (favoriteID, itemID) in boundItems where activeFavorites.contains(favoriteID) && itemID != locationsRowSentinel {
+            favoriteByItemID[itemID] = favoriteID
+        }
+
+        var result: [Config.SidebarOrderSlot] = liveRows.map { row in
+            if let favoriteID = favoriteByItemID[row.itemID] {
+                return .favorite(favoriteID)
+            }
+            return .unmanaged(row.itemID)
+        }
+
+        var presentFavorites = Set<UUID>()
+        for slot in result {
+            if case .favorite(let id) = slot {
+                presentFavorites.insert(id)
+            }
+        }
+
+        for (index, slot) in previous.enumerated() {
+            guard case .favorite(let missingID) = slot,
+                  activeFavorites.contains(missingID),
+                  !presentFavorites.contains(missingID) else {
+                continue
+            }
+
+            // Walk backwards in `previous` to find the nearest predecessor already in `result`.
+            var insertIndex = 0
+            for prevSlot in previous[..<index].reversed() {
+                if let existingIndex = result.firstIndex(of: prevSlot) {
+                    insertIndex = existingIndex + 1
+                    break
+                }
+            }
+            result.insert(.favorite(missingID), at: insertIndex)
+            presentFavorites.insert(missingID)
+        }
+
+        return result
     }
 
     /// Rewrite a row that already carries the right code, so Finder redraws it.
@@ -1359,17 +1912,18 @@ private enum SidebarReconciler {
         row: SidebarItem,
         osType: String,
         reason: ReconcileReason,
+        context: Context,
         rows: inout [SidebarItem]
     ) -> SidebarItem {
         guard let path = row.path, !row.displayName.isEmpty else { return row }
         // Migration repairs known susceptible targets. On a manual Refresh a
         // mirror at an arbitrary path needs the same redraw as a streamed folder.
-        if reason == .migration, !isVolumeRoot(path), !CloudFolder.contains(path), IconAuthority.detect(atPath: path) == nil {
+        if reason == .migration, !context.isVolumeRoot(path), !CloudFolder.contains(path), IconAuthority.detect(atPath: path) == nil {
             return row
         }
 
         do {
-            let patched = try SidebarItemManager.shared.upsert(
+            let patched = try context.sidebar.upsert(
                 url: URL(fileURLWithPath: path),
                 displayName: row.displayName,
                 osType: osType,
@@ -1385,7 +1939,7 @@ private enum SidebarReconciler {
             // carrying the right code. Rewriting the property is the weaker second
             // attempt; if that fails too there is nothing to tell the user, because
             // nothing is broken that they could act on.
-            try? SidebarItemManager.shared.setOSType(osType, itemID: row.itemID)
+            try? context.sidebar.setOSType(osType, itemID: row.itemID)
             NSLog("SidebarFavorites: could not repaint '\(row.displayName)': \(error.localizedDescription)")
             return row
         }
@@ -1402,10 +1956,11 @@ private enum SidebarReconciler {
         row: SidebarItem,
         restoringDisplayName: String? = nil,
         reason: ReconcileReason = .sync,
+        context: Context,
         rows: inout [SidebarItem],
         outcome: inout RowOutcome
     ) {
-        let manager = SidebarItemManager.shared
+        let manager = context.sidebar
         var current = row
 
         // An empty name is never restored: `SFLBridge` rejects it, and writing one
@@ -1439,10 +1994,10 @@ private enum SidebarReconciler {
                 outcome.warnings.append("Couldn't apply the icon for '\(favorite.listTitle)' to its sidebar row: \(error.localizedDescription)")
             }
         } else if reason != .sync {
-            current = repaint(row: current, osType: osType, reason: reason, rows: &rows)
+            current = repaint(row: current, osType: osType, reason: reason, context: context, rows: &rows)
         }
 
-        mirrorToLocations(osType: osType, path: current.path, favoriteName: favorite.listTitle, outcome: &outcome)
+        mirrorToLocations(osType: osType, path: current.path, favoriteName: favorite.listTitle, outcome: &outcome, context: context)
 
         outcome.bindings.append(BindingUpdate(favorite, itemID: current.itemID, provenance: .adopted))
         outcome.boundItems[favorite.id] = current.itemID
@@ -1453,7 +2008,8 @@ private enum SidebarReconciler {
         favorite: Favorite,
         row: SidebarItem?,
         rows: inout [SidebarItem],
-        outcome: inout RowOutcome
+        outcome: inout RowOutcome,
+        context: Context
     ) {
         // A row this favorite never claimed is not ours to touch.
         guard favorite.sidebarProvenance != .unbound else { return }
@@ -1469,7 +2025,7 @@ private enum SidebarReconciler {
         // row or rewrites one, so the decision is made against what is there NOW.
         let live: SidebarItem?
         do {
-            live = try SidebarItemManager.shared.item(withID: row.itemID)
+            live = try context.sidebar.item(withID: row.itemID)
         } catch {
             // Cannot see the list: change nothing, keep the binding, let the next
             // pass retry. Withdrawing the binding here would forfeit the only proof
@@ -1505,7 +2061,7 @@ private enum SidebarReconciler {
 
         if ownedByUs {
             do {
-                try SidebarItemManager.shared.remove(itemID: live.itemID)
+                try context.sidebar.remove(itemID: live.itemID)
                 rows.removeAll { $0.itemID == live.itemID }
                 // Removing a row needs no redraw of anything that is still visible.
             } catch {
@@ -1525,7 +2081,7 @@ private enum SidebarReconciler {
         // cleared rather than removed - and it has to happen even when the
         // Favorites row below turns out to carry an override we may not touch,
         // otherwise a deleted favorite leaves its icon on screen under Locations.
-        mirrorToLocations(osType: nil, path: live.path, favoriteName: favorite.listTitle, outcome: &outcome)
+        mirrorToLocations(osType: nil, path: live.path, favoriteName: favorite.listTitle, outcome: &outcome, context: context)
 
         guard let currentCode = live.osType else { return }
 
@@ -1548,7 +2104,7 @@ private enum SidebarReconciler {
             // Clearing goes through the upsert's propertiesToClear - passing NULL
             // to LSSharedFileListItemSetProperty crashes. The row's current name
             // has to be passed back in or the label resets to the folder's own name.
-            try SidebarItemManager.shared.clearOSType(
+            try context.sidebar.clearOSType(
                 url: URL(fileURLWithPath: path),
                 displayName: live.displayName
             )
@@ -1570,7 +2126,11 @@ private enum SidebarReconciler {
     /// when the folder moves while `folderPath` does not, and IDs can be recycled -
     /// so an ID match that resolves somewhere this favorite does not claim is
     /// discarded rather than mutated.
-    private static func match(_ favorite: Favorite, in rows: [SidebarItem]) -> RowMatch {
+    private static func match(
+        _ favorite: Favorite,
+        in rows: [SidebarItem],
+        targetExists: @Sendable (Favorite) -> Bool
+    ) -> RowMatch {
         let candidates = favorite.pathMatchCandidates
         let byPath = rows.first { $0.matches(anyOf: candidates) }
 
@@ -1616,7 +2176,7 @@ private enum SidebarReconciler {
 
     /// A spacer's target is a file (see `SpacerStore`); every other favorite's is
     /// a folder.
-    private static func targetExists(_ favorite: Favorite) -> Bool {
+    static func defaultTargetExists(_ favorite: Favorite) -> Bool {
         favorite.isSpacer
             ? FileManager.default.fileExists(atPath: favorite.expandedFolderPath)
             : folderExists(at: favorite.expandedFolderPath)

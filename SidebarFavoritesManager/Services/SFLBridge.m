@@ -198,7 +198,116 @@ static BOOL SFLIsWellFormedOSType(NSString * _Nullable osType) {
     return [osType canBeConvertedToEncoding:NSASCIIStringEncoding];
 }
 
+#pragma mark - Favorites Observation
+
+/// Main-thread-owned state for a registered LSSharedFileList observer.
+///
+/// Retained once by the observer registration while `registered == YES` so the
+/// C callback context can never dangle even if the outer token deallocates off
+/// the main thread.
+@interface SFLFavoritesObserverBox : NSObject
+@property (nonatomic, assign) LSSharedFileListRef _Nullable list;
+@property (nonatomic, copy, nullable) dispatch_block_t handler;
+@property (nonatomic, assign) BOOL active;
+@property (nonatomic, assign) BOOL registered;
+@end
+
+@implementation SFLFavoritesObserverBox
+@end
+
+static void SFLFavoritesObserverCallback(LSSharedFileListRef inList, void *context) {
+    (void)inList;
+    SFLFavoritesObserverBox *box = (__bridge SFLFavoritesObserverBox *)context;
+    if (!box.active || box.handler == nil) {
+        return;
+    }
+    box.handler();
+}
+
+@implementation SFLFavoritesObserver {
+    SFLFavoritesObserverBox *_box;
+}
+
+- (instancetype)initWithList:(LSSharedFileListRef)list handler:(dispatch_block_t)handler {
+    self = [super init];
+    if (self != nil) {
+        SFLFavoritesObserverBox *box = [[SFLFavoritesObserverBox alloc] init];
+        box.list = list;
+        box.handler = handler;
+        box.active = YES;
+        box.registered = NO;
+        _box = box;
+
+        dispatch_block_t registerBlock = ^{
+            if (!box.active || box.list == NULL) {
+                return;
+            }
+            void *context = (__bridge_retained void *)box;
+            box.registered = YES;
+            LSSharedFileListAddObserver(box.list,
+                                        CFRunLoopGetMain(),
+                                        kCFRunLoopCommonModes,
+                                        SFLFavoritesObserverCallback,
+                                        context);
+        };
+        if ([NSThread isMainThread]) {
+            registerBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), registerBlock);
+        }
+    }
+    return self;
+}
+
+- (void)invalidate {
+    SFLFavoritesObserverBox *box = _box;
+    if (box == nil) {
+        return;
+    }
+    dispatch_block_t teardown = ^{
+        if (!box.active) {
+            return;
+        }
+        box.active = NO;
+        box.handler = nil;
+        if (box.registered && box.list != NULL) {
+            LSSharedFileListRemoveObserver(box.list,
+                                           CFRunLoopGetMain(),
+                                           kCFRunLoopCommonModes,
+                                           SFLFavoritesObserverCallback,
+                                           (__bridge void *)box);
+            box.registered = NO;
+            CFRelease((__bridge CFTypeRef)box);
+        }
+        if (box.list != NULL) {
+            CFRelease(box.list);
+            box.list = NULL;
+        }
+    };
+    if ([NSThread isMainThread]) {
+        teardown();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), teardown);
+    }
+}
+
+- (void)dealloc {
+    [self invalidate];
+}
+
+@end
+
 @implementation SFLBridge
+
+#pragma mark - Observing
+
++ (nullable SFLFavoritesObserver *)observeFavoritesChanges:(dispatch_block_t)handler {
+    LSSharedFileListRef list = SFLCreateFavoritesList();
+    if (list == NULL) {
+        return nil;
+    }
+    return [[SFLFavoritesObserver alloc] initWithList:list handler:handler];
+}
 
 #pragma mark - Reading
 

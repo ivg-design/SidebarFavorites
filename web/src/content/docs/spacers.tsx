@@ -9,9 +9,9 @@ export const meta: DocMeta = {
   slug: "spacers",
   title: "Spacers",
   group: "Guides",
-  description: "A spacer is a blank row in Finder's sidebar, with no icon and no name, that separates groups of favorites. This page shows how to add one, how to move it with the arrows, what clicking it does, which helper app and files it uses, and how to remove it. Read it if you want gaps in a long sidebar.",
-  keywords: ["spacer", "separator", "divider", "blank row", "gap", "group", "arrows", "move", "reorder", "helper app", "spacers.noindex", "do-nothing"],
-  excerpt: "Click the dashed-rectangle button next to + to add a blank row to Finder's sidebar, then move it into place with the arrows on its row. Clicking a spacer does nothing; a small helper app makes that possible.",
+  description: "A spacer is a blank row in Finder's sidebar, with no icon and no name, that separates groups of favorites. This page shows how to add one, how to drag it into place, what clicking it does, which helper app and files it uses, and how to remove it. Read it if you want gaps in a long sidebar.",
+  keywords: ["spacer", "separator", "divider", "blank row", "gap", "group", "drag", "move", "reorder", "helper app", "spacers.noindex", "do-nothing"],
+  excerpt: "Click the dashed-rectangle button next to + to add a blank row to Finder's sidebar, then drag its row into place in the manager window. Clicking a spacer does nothing; a small helper app makes that possible.",
   sections: [
     { id: "what-it-is", title: "What a spacer is" },
     { id: "add", title: "Add a spacer" },
@@ -47,12 +47,10 @@ export function Body() {
       </Steps>
 
       <H2 id="place">Place a spacer</H2>
-      <p>Finder cannot drag a spacer, because a blank row has nothing to grab. You move it from the manager window instead. While at least one spacer is enabled, a strip above the list says so: <q>Finder can&rsquo;t drag a spacer. To move one, use the</q> up and down arrows <q>on its row below - each click moves it one place in Finder&rsquo;s sidebar.</q></p>
+      <p>Finder cannot drag a spacer, because a blank row has nothing to grab. You drag it in the manager window instead, where every row in Finder&rsquo;s sidebar can be reordered directly.</p>
       <Steps>
-        <Step title={<>Find the spacer&rsquo;s row, labelled <strong>Spacer</strong>.</>} see="Its up and down arrow buttons are always visible, not only when you point at the row." />
-        <Step title="Click the up arrow or the down arrow." see={<>The spacer moves one place in Finder&rsquo;s sidebar. The help text says <q>Move this spacer up one place in Finder&rsquo;s sidebar</q> or <q>Move this spacer down one place in Finder&rsquo;s sidebar</q>.</>}>
-          <p>Click again for each further place.</p>
-        </Step>
+        <Step title={<>Find the spacer&rsquo;s row, labelled <strong>Spacer</strong>.</>} see="Spacer rows carry a subtle accent-tinted pinstripe background so they stand out in the list." />
+        <Step title="Drag the row up or down to the slot you want and drop it." see="An accent line previews where the row will land, and Finder's sidebar updates to match." />
       </Steps>
       <p>A spacer row has no <strong>Reveal</strong> or <strong>Edit</strong> button, because it has no folder to show and nothing to edit. <strong>Delete</strong> appears when you point at the row.</p>
 
@@ -82,7 +80,7 @@ export function Body() {
       <Table label="Spacer problems">
         <thead><tr><th>What you see</th><th>Cause</th><th>Fix</th></tr></thead>
         <tbody>
-          <tr><td>Finder will not let you drag the spacer.</td><td>A blank row has nothing to grab.</td><td>Use the arrows on its row in the manager window.</td></tr>
+          <tr><td>Finder will not let you drag the spacer.</td><td>A blank row has nothing to grab.</td><td>Drag its row up or down in the manager window.</td></tr>
           <tr><td>The alert appears each time you add a spacer.</td><td>You chose <strong>Add Spacer</strong>, not <strong>Add, and Don&rsquo;t Show Again</strong>.</td><td>Choose <strong>Add, and Don&rsquo;t Show Again</strong> next time.</td></tr>
           <tr><td>The spacer is missing from Finder&rsquo;s sidebar.</td><td>The spacer is switched off, or its row was removed in Finder.</td><td>Switch it on, or press <strong>Refresh</strong> in the manager window. The app adds the row again, at the bottom.</td></tr>
         </tbody>
