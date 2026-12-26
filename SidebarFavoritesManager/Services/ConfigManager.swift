@@ -16,9 +16,14 @@ final class ConfigManager: ObservableObject {
     private let fileManager = FileManager.default
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    private let customAppSupportURL: URL?
 
     /// Base directory for all app data
     var appSupportURL: URL {
+        if let customAppSupportURL {
+            try? fileManager.createDirectory(at: customAppSupportURL, withIntermediateDirectories: true)
+            return customAppSupportURL
+        }
         var url = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("SidebarFavorites")
         #if DEBUG
@@ -91,7 +96,8 @@ final class ConfigManager: ObservableObject {
         return backupURL
     }
 
-    private init() {
+    init(appSupportURL: URL? = nil) {
+        self.customAppSupportURL = appSupportURL
         // Initialize with default first
         self.config = Config()
 

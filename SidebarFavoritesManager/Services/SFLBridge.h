@@ -49,6 +49,21 @@ typedef NS_ENUM(NSInteger, SFLBridgeErrorCode) {
     SFLBridgeErrorCodeInvalidOSType   = 5,
 };
 
+/// Token returned by `+[SFLBridge observeFavoritesChanges:]`.
+///
+/// Registers an `LSSharedFileListAddObserver` on the main run loop so the app
+/// learns when Finder's Favorites list changes (e.g. a user drags a row in
+/// Finder) without polling or writing back to the list.
+@interface SFLFavoritesObserver : NSObject
+
+/// Stops observing changes. Safe to call more than once and from any thread.
+- (void)invalidate;
+
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)new NS_UNAVAILABLE;
+
+@end
+
 /// The only code in the project permitted to touch LSSharedFileList.
 ///
 /// Every method creates its own list reference, takes its own snapshot, and holds
@@ -56,6 +71,11 @@ typedef NS_ENUM(NSInteger, SFLBridgeErrorCode) {
 /// snapshot CFArray and using one after the array is released is an immediate
 /// crash.
 @interface SFLBridge : NSObject
+
+/// Begins observing changes to Finder's Favorites list on the main run loop.
+/// Returns nil if the Favorites list is unavailable.
++ (nullable SFLFavoritesObserver *)observeFavoritesChanges:(dispatch_block_t)handler
+    NS_SWIFT_NAME(observeFavoritesChanges(_:));
 
 /// Rows in list order.
 ///
