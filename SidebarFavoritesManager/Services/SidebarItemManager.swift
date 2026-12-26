@@ -46,6 +46,31 @@ struct SidebarItem: Equatable, Sendable {
     }
 }
 
+/// Interface to Finder's Favorites and Locations lists.
+///
+/// `SidebarItemManager` is the sole production implementation; tests supply an
+/// in-memory implementation so recovery logic can be verified without touching
+/// the user's real Finder sidebar.
+protocol SidebarBackend: Sendable {
+    func snapshot() throws -> [SidebarItem]
+    func item(withID itemID: UInt32) throws -> SidebarItem?
+    @discardableResult
+    func upsert(url: URL, displayName: String, osType: String, expecting itemID: UInt32?) throws -> SidebarItemManager.UpsertResult
+    func setOSType(_ osType: String, itemID: UInt32) throws
+    func clearOSType(url: URL, displayName: String) throws
+    @discardableResult
+    func setVolumeOSType(_ osType: String?, path: String) throws -> Bool
+    func place(url: URL, displayName: String, after anchorID: UInt32?) throws
+    func remove(itemID: UInt32) throws
+}
+
+extension SidebarBackend {
+    @discardableResult
+    func upsert(url: URL, displayName: String, osType: String) throws -> SidebarItemManager.UpsertResult {
+        try upsert(url: url, displayName: displayName, osType: osType, expecting: nil)
+    }
+}
+
 /// Swift facade over `SFLBridge`, the only code in the project that touches
 /// `LSSharedFileList`.
 ///
@@ -60,7 +85,7 @@ struct SidebarItem: Equatable, Sendable {
 ///
 /// `@unchecked Sendable` is accurate rather than a shortcut: the class stores no
 /// mutable state beyond the lock below, and every list mutation is taken under it.
-final class SidebarItemManager: @unchecked Sendable {
+final class SidebarItemManager: SidebarBackend, @unchecked Sendable {
     static let shared = SidebarItemManager()
 
     /// Serializes list mutations. Recursive because `upsert` re-snapshots while
@@ -71,6 +96,13 @@ final class SidebarItemManager: @unchecked Sendable {
     private init() {}
 
     // MARK: - Reading
+
+    /// Begins observing external changes to Finder's Favorites list on the main
+    /// run loop. Returns a token that stops observing when invalidated or
+    /// deallocated.
+    func observeFavoritesChanges(_ handler: @escaping () -> Void) -> SFLFavoritesObserver? {
+        SFLBridge.observeFavoritesChanges(handler)
+    }
 
     /// Every Favorites row, in list order.
     func snapshot() throws -> [SidebarItem] {
