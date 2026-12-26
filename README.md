@@ -113,7 +113,7 @@ Finder owns the rows in Locations, so the app only ever patches one in place. It
 
 ## Spacers
 
-A long sidebar reads better in groups. Click the dashed-rectangle button next to **+** to add a **spacer** - a sidebar row with no icon and no name. It appears at the bottom of Finder's sidebar; click the **up/down arrows** on its row in the app's list to move it into place, one place per click (Finder can't drag a row that has nothing to show). The app's window shows a reminder whenever you have spacers. Clicking a spacer in Finder does nothing.
+A long sidebar reads better in groups. Click the dashed-rectangle button next to **+** to add a **spacer** - a sidebar row with no icon and no name. It appears at the bottom of Finder's sidebar; drag its row up or down in the app's list to move it into place (Finder can't drag a row that has nothing to show). Clicking a spacer in Finder does nothing.
 
 **Spacers use a small do-nothing helper app.** A sidebar row has to point at something, and a row pointing at a folder opens it when clicked. So each spacer is an empty, blank-named file of a private type that only one helper - `SidebarFavorites Spacer` - can open, and the helper quits the moment it starts: no window, no Dock icon, nothing left running. The app explains this before the first spacer is made. The helper and the spacer files live in `~/Library/Application Support/SidebarFavorites/Spacers.noindex/` (kept out of Spotlight); the helper is ad-hoc signed and registered as the only app for that type, and removing the last spacer deletes it.
 

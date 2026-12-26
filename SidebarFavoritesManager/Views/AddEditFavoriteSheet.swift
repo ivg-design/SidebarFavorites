@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct AddEditFavoriteSheet: View {
     let existingFavorite: Favorite?
+    let initialFolderPath: String?
     let onSave: (Favorite) -> Void
 
     /// Persist, rebuild and restart Finder without dismissing - see `apply()`.
@@ -98,9 +99,11 @@ struct AddEditFavoriteSheet: View {
     private var isPersisted: Bool { isEditing || appliedSnapshot != nil }
 
     init(favorite: Favorite?,
+         initialFolderPath: String? = nil,
          onApply: ((Favorite) async -> String?)? = nil,
          onSave: @escaping (Favorite) -> Void) {
         self.existingFavorite = favorite
+        self.initialFolderPath = initialFolderPath
         self.onApply = onApply
         self.onSave = onSave
     }
@@ -320,6 +323,10 @@ struct AddEditFavoriteSheet: View {
                 // Opened on something already on disk, so there is nothing to
                 // apply until the user changes something.
                 appliedSnapshot = FormSnapshot(favorite)
+            } else if let initialFolderPath {
+                folderPath = initialFolderPath
+                name = Favorite.canonicalName(forFolderPath: initialFolderPath)
+                refreshIconAuthority(for: initialFolderPath)
             }
             #if DEBUG
             if existingFavorite == nil && ScreenshotMode.newFavoriteCustom { iconType = .custom }

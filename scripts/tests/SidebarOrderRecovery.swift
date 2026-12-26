@@ -464,6 +464,7 @@ struct SidebarOrderRecoveryTests {
         try check(removeWarnings.isEmpty, "unexpected removeAll warnings: \(removeWarnings)")
         try check(coordinator.autoSyncSuspended, "autoSyncSuspended was not set after removeAllSidebarIcons")
         try check(coordinator.boundItems.isEmpty, "boundItems should be empty after removeAllSidebarIcons")
+        try check(coordinator.sidebarRows.isEmpty, "sidebarRows was not refreshed after removeAllSidebarIcons")
         try check(backend.currentRows().isEmpty, "managed rows were not removed")
         try check(backend.locationOSType(for: diskPath) == nil, "Locations icon was not cleared")
 

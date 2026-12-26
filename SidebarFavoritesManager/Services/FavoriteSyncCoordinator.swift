@@ -43,6 +43,9 @@ final class FavoriteSyncCoordinator: ObservableObject {
     /// live. Drives the row's "In Sidebar" status.
     @Published private(set) var boundItems: [UUID: UInt32] = [:]
 
+    /// Live snapshot of Finder's Favorites list in exact sidebar order.
+    @Published private(set) var sidebarRows: [SidebarItem] = []
+
     /// True when Finder is drawing something the app has since changed, so it has
     /// to relaunch before the sidebar is correct.
     ///
@@ -321,6 +324,8 @@ final class FavoriteSyncCoordinator: ObservableObject {
             return
         }
 
+        sidebarRows = liveRows
+
         let updatedOrder = SidebarReconciler.observedSidebarOrder(
             previous: configManager.config.sidebarOrder,
             liveRows: liveRows,
@@ -524,12 +529,67 @@ final class FavoriteSyncCoordinator: ObservableObject {
         guard !favorite.locationsOnly else { return }
         guard let itemID = boundItems[favorite.id] ?? favorite.sidebarItemID,
               itemID != SidebarReconciler.locationsRowSentinel else { return }
+        await moveSidebarItem(itemID: itemID, by: offset)
+    }
+
+    /// Move any Finder sidebar row (managed or unmanaged) one place up (-1) or
+    /// down (+1) and immediately refresh the live snapshot and saved order.
+    func moveSidebarItem(itemID: UInt32, by offset: Int) async {
+        guard itemID != SidebarReconciler.locationsRowSentinel else { return }
         let sidebar = environment.sidebar
-        if let failure = await enqueue({ SidebarReconciler.move(itemID: itemID, by: offset, sidebar: sidebar) }) {
+        let result: (failure: String?, liveRows: [SidebarItem]?) = await enqueue {
+            if let failure = SidebarReconciler.move(itemID: itemID, by: offset, sidebar: sidebar) {
+                return (failure, nil)
+            }
+            return (nil, try? sidebar.snapshot())
+        }
+        applyMoveResult(result)
+    }
+
+    /// Move any Finder sidebar row directly after `anchorID` (or first when nil)
+    /// and immediately refresh the live snapshot and saved order.
+    func moveSidebarItem(itemID: UInt32, after anchorID: UInt32?) async {
+        guard itemID != SidebarReconciler.locationsRowSentinel,
+              anchorID != SidebarReconciler.locationsRowSentinel else { return }
+        let sidebar = environment.sidebar
+        let result: (failure: String?, liveRows: [SidebarItem]?) = await enqueue {
+            do {
+                let rows = try sidebar.snapshot()
+                guard let row = rows.first(where: { $0.itemID == itemID }),
+                      let location = row.location else {
+                    return ("That row is no longer in Finder's sidebar.", nil)
+                }
+                if let anchorID, !rows.contains(where: { $0.itemID == anchorID }) {
+                    return ("The row this one belongs after is no longer in Finder's sidebar.", nil)
+                }
+                try sidebar.place(
+                    url: URL(fileURLWithPath: location),
+                    displayName: row.displayName,
+                    after: anchorID
+                )
+                return (nil, try? sidebar.snapshot())
+            } catch {
+                return ("Couldn't move the row: \(error.localizedDescription)", nil)
+            }
+        }
+        applyMoveResult(result)
+    }
+
+    private func applyMoveResult(_ result: (failure: String?, liveRows: [SidebarItem]?)) {
+        if let failure = result.failure {
             report(error: failure)
             return
         }
-        await captureObservedSidebarOrder()
+        if let liveRows = result.liveRows {
+            sidebarRows = liveRows
+            let updatedOrder = SidebarReconciler.observedSidebarOrder(
+                previous: configManager.config.sidebarOrder,
+                liveRows: liveRows,
+                favorites: configManager.config.favorites,
+                boundItems: boundItems
+            )
+            try? configManager.setSidebarOrder(updatedOrder)
+        }
     }
 
     func favoriteToggled(_ favorite: Favorite) async {
@@ -621,6 +681,7 @@ final class FavoriteSyncCoordinator: ObservableObject {
         }
         collected += applyBindings(outcome.bindings)
         boundItems = [:]
+        sidebarRows = outcome.sidebarRows ?? []
         collected += teardownWarnings
 
         // Advanced helpers go with the icons, and the favorites are demoted to
@@ -919,6 +980,9 @@ final class FavoriteSyncCoordinator: ObservableObject {
         }
         collected += applyBindings(rows.bindings)
         boundItems = rows.boundItems
+        if let liveRows = rows.sidebarRows {
+            sidebarRows = liveRows
+        }
         if let updatedOrder = rows.sidebarOrder {
             do {
                 try configManager.setSidebarOrder(updatedOrder)
@@ -965,6 +1029,7 @@ final class FavoriteSyncCoordinator: ObservableObject {
         for binding in outcome.bindings {
             boundItems.removeValue(forKey: binding.id)
         }
+        sidebarRows = outcome.sidebarRows ?? []
         if outcome.needsFinderRestart {
             needsFinderRestart = true
         }
@@ -1096,6 +1161,7 @@ private struct RowOutcome: Sendable {
     var bindings: [BindingUpdate] = []
     var warnings: [String] = []
     var boundItems: [UUID: UInt32] = [:]
+    var sidebarRows: [SidebarItem]?
     var sidebarOrder: [Config.SidebarOrderSlot]?
     var needsFinderRestart = false
     /// Non-nil when the list itself could not be read.
@@ -1258,6 +1324,7 @@ enum SidebarReconciler {
         }
 
         if let liveRows = try? context.sidebar.snapshot() {
+            outcome.sidebarRows = liveRows
             let activeFavorites = Set(favorites.filter { $0.enabled && !$0.locationsOnly }.map(\.id))
             outcome.sidebarOrder = mergedSidebarOrder(
                 previous: savedOrder,
@@ -1336,6 +1403,10 @@ enum SidebarReconciler {
                                   context: context)
             }
         }
+
+        // Refresh the post-teardown snapshot so callers clear removed rows;
+        // a failed read leaves `sidebarRows` nil so callers invalidate stale rows.
+        outcome.sidebarRows = try? context.sidebar.snapshot()
 
         return outcome
     }
